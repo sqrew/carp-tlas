@@ -1,0 +1,30 @@
+;; =============================================================================
+;; carp-tlas / tlas_coords.carp
+;; Camera-Relative `WorldPos128` Split-Anchor Rebasing for `TlasIndex`
+;; =============================================================================
+
+(load-once "../carp-coords/carp-coords.carp")
+(load-once "tlas_core.carp")
+
+(defmodule TlasCoords
+  ;; Sync an entity carrying `(WorldPos128, TlasPlacement, TlasLink)` into `tlas`
+  ;; rebased into exact camera-relative `(pos - cam-anchor) / gauge` coordinates!
+  (defn sync-camera-relative! [tlas cam-anchor gauge entity-id wpos placement existing-link]
+    (let [g      (if (> gauge 0.0) gauge 1.0)
+          rel-p  (ScaleGauge.rebase-pos wpos cam-anchor g)
+          rel-vs (/ @(TlasPlacement.voxel-size placement) g)
+          cur-id @(TlasLink.inst-id existing-link)]
+      (if (>= cur-id 0)
+        (do
+          (TlasIndex.update-pose! tlas cur-id &rel-p (TlasPlacement.rot placement) rel-vs)
+          @existing-link)
+        (let [nid (TlasIndex.add! tlas
+                                  &rel-p
+                                  (TlasPlacement.rot placement)
+                                  rel-vs
+                                  @(TlasPlacement.grid-dim placement)
+                                  @(TlasPlacement.blas-id placement)
+                                  @(TlasPlacement.layer-mask placement)
+                                  entity-id)]
+          (TlasLink.init nid)))))
+)

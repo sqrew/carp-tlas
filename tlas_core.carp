@@ -1,0 +1,335 @@
+;; =============================================================================
+;; carp-tlas / tlas_core.carp
+;; Payload-Agnostic Multi-Scale World-Space `TLAS` over `BLAS` Handles
+;;
+;; Built on:
+;;   - `../carp-math/transform.carp` (`Vector3`, `Quaternion`)
+;;   - `../carp-physics-3d/bvh.carp` (`BVH`, `AABB`)
+;;   - `../carp-blas/carp-blas.carp` (`BlasRayHit`, `TreeBlas64`, `PyramidBlas64`)
+;; =============================================================================
+
+(load-once "../carp-math/transform.carp")
+(load-once "../carp-physics-3d/bvh.carp")
+(load-once "../carp-blas/carp-blas.carp")
+
+(use Double)
+(use Vector3)
+(use Quaternion)
+(use Geometry)
+(use BVH)
+
+;; Standard layer bitmask conventions (callers may define any custom bits too)
+(def TLAS_LAYER_MATTER   1)
+(def TLAS_LAYER_HEAT     2)
+(def TLAS_LAYER_PRESSURE 4)
+(def TLAS_LAYER_RIGID    8)
+(def TLAS_LAYER_ALL      2147483647)
+
+(deftemplate ctlas-u32-as-f32 (Fn [Int] Float)
+  "float $NAME(int v)"
+  "$DECL { uint32_t u = (uint32_t)v; float f; memcpy(&f, &u, sizeof(float)); return f; }")
+
+;; ECS-friendly placement component (`implements zero` for `carp-ecs-lite`)
+(deftype TlasPlacement [
+  pos        (Vector3 Double) ;; World-space geometric center of the BLAS cube
+  rot        Quaternion       ;; Local -> World orientation
+  voxel-size Double           ;; World meters per leaf voxel (e.g. 0.05 for Matter, 0.20 for 4x-coarser Heat!)
+  grid-dim   Int              ;; Voxel dimension of the BLAS (e.g. 256 or 64)
+  blas-id    Int              ;; Caller BLAS table index / handle
+  layer-mask Int              ;; Bitmask of field/render layers
+])
+
+(defmodule TlasPlacement
+  (defn zero []
+    (TlasPlacement.init (Vector3.init 0.0 0.0 0.0)
+                        (Quaternion.identity)
+                        1.0
+                        64
+                        0
+                        1))
+  (implements zero TlasPlacement.zero)
+)
+
+(deftype TlasEntry [
+  pos        (Vector3 Double)
+  rot        Quaternion
+  inv-rot    Quaternion
+  voxel-size Double
+  inv-voxel  Double
+  grid-dim   Int
+  half-ext   Double
+  blas-id    Int
+  layer-mask Int
+  entity-id  Int
+  bvh-proxy  Int
+  active     Bool
+])
+
+(deftype TlasWorldHit [
+  hit        Bool
+  inst-id    Int
+  blas-id    Int
+  entity-id  Int
+  t-world    Double
+  point      (Vector3 Double)
+  normal     (Vector3 Double)
+  vx         Int
+  vy         Int
+  vz         Int
+  payload    Uint32
+  steps      Int
+])
+
+(defmodule TlasWorldHit
+  (defn miss []
+    (TlasWorldHit.init false -1 -1 -1 1000000000.0
+                       (Vector3.init 0.0 0.0 0.0)
+                       (Vector3.init 0.0 1.0 0.0)
+                       0 0 0 (Uint32.from-long 0l) 0))
+)
+
+(deftype TlasIndex [
+  entries    (Array TlasEntry)
+  free-slots (Array Int)
+  live-count Int
+  bvh        BVH
+])
+
+(defmodule TlasIndex
+  (defn new [fat-margin]
+    (TlasIndex.init [] [] 0 (BVH.new (if (> fat-margin 0.01) fat-margin 0.05))))
+
+  (defn clear! [tlas]
+    (do
+      (TlasIndex.set-entries! tlas [])
+      (TlasIndex.set-free-slots! tlas [])
+      (TlasIndex.set-live-count! tlas 0)
+      (BVH.clear! (TlasIndex.bvh tlas))))
+
+  ;; Exact tight world-space AABB of an oriented `[-half_ext .. +half_ext]^3` BLAS cube centered at `pos`
+  (defn compute-obb-aabb [pos rot half-ext]
+    (let [ex (Quaternion.rotate rot &(Vector3.init 1.0 0.0 0.0))
+          ey (Quaternion.rotate rot &(Vector3.init 0.0 1.0 0.0))
+          ez (Quaternion.rotate rot &(Vector3.init 0.0 0.0 1.0))
+          rx (* half-ext (+ (abs @(Vector3.x &ex)) (+ (abs @(Vector3.x &ey)) (abs @(Vector3.x &ez)))))
+          ry (* half-ext (+ (abs @(Vector3.y &ex)) (+ (abs @(Vector3.y &ey)) (abs @(Vector3.y &ez)))))
+          rz (* half-ext (+ (abs @(Vector3.z &ex)) (+ (abs @(Vector3.z &ey)) (abs @(Vector3.z &ez)))))
+          r  (Vector3.init rx ry rz)]
+      (AABB.init (Vector3.sub pos &r) (Vector3.add pos &r))))
+
+  (defn- build-entry [pos rot voxel-size grid-dim blas-id layer-mask entity-id proxy active]
+    (let [vs   (if (> voxel-size 0.0000001) voxel-size 0.0000001)
+          ivs  (/ 1.0 vs)
+          gdim (if (> grid-dim 1) grid-dim 1)
+          hext (* 0.5 (* (Double.from-int gdim) vs))
+          qn   (Quaternion.normalize rot)
+          qi   (Quaternion.conjugate &qn)]
+      (TlasEntry.init @pos qn qi vs ivs gdim hext blas-id layer-mask entity-id proxy active)))
+
+  ;; Insert a BLAS instance into the TLAS + SAH Fat-AABB BVH; returns stable `inst-id` (`>= 0`).
+  (defn add! [tlas pos rot voxel-size grid-dim blas-id layer-mask entity-id]
+    (let [vs    (if (> voxel-size 0.0000001) voxel-size 0.0000001)
+          gdim  (if (> grid-dim 1) grid-dim 1)
+          hext  (* 0.5 (* (Double.from-int gdim) vs))
+          qn    (Quaternion.normalize rot)
+          box   (compute-obb-aabb pos &qn hext)
+          nfree (Array.length (TlasIndex.free-slots tlas))
+          slot  (if (> nfree 0)
+                  (Array.pop-back! (TlasIndex.free-slots tlas))
+                  (Array.length (TlasIndex.entries tlas)))
+          proxy (BVH.insert! (TlasIndex.bvh tlas) &box slot)
+          ent   (build-entry pos &qn vs gdim blas-id layer-mask entity-id proxy true)]
+      (do
+        (if (< slot (Array.length (TlasIndex.entries tlas)))
+          (Array.aset! (TlasIndex.entries tlas) slot ent)
+          (Array.push-back! (TlasIndex.entries tlas) ent))
+        (TlasIndex.set-live-count! tlas (+ @(TlasIndex.live-count tlas) 1))
+        slot)))
+
+  (defn add-placement! [tlas placement entity-id]
+    (add! tlas
+          (TlasPlacement.pos placement)
+          (TlasPlacement.rot placement)
+          @(TlasPlacement.voxel-size placement)
+          @(TlasPlacement.grid-dim placement)
+          @(TlasPlacement.blas-id placement)
+          @(TlasPlacement.layer-mask placement)
+          entity-id))
+
+  ;; Update pose/scale in-place and move its Fat-AABB BVH proxy (`O(1)` when inside fat margin!)
+  (defn update-pose! [tlas inst-id pos rot voxel-size]
+    (when (and (>= inst-id 0) (< inst-id (Array.length (TlasIndex.entries tlas))))
+      (let [old @(Array.unsafe-nth (TlasIndex.entries tlas) inst-id)]
+        (when @(TlasEntry.active &old)
+          (let [disp (Vector3.sub pos (TlasEntry.pos &old))
+                gdim @(TlasEntry.grid-dim &old)
+                vs   (if (> voxel-size 0.0000001) voxel-size 0.0000001)
+                hext (* 0.5 (* (Double.from-int gdim) vs))
+                qn   (Quaternion.normalize rot)
+                box  (compute-obb-aabb pos &qn hext)
+                _    (BVH.move! (TlasIndex.bvh tlas) @(TlasEntry.bvh-proxy &old) &box &disp)
+                upd  (build-entry pos &qn vs gdim
+                                  @(TlasEntry.blas-id &old)
+                                  @(TlasEntry.layer-mask &old)
+                                  @(TlasEntry.entity-id &old)
+                                  @(TlasEntry.bvh-proxy &old)
+                                  true)]
+            (Array.aset! (TlasIndex.entries tlas) inst-id upd))))))
+
+  (defn remove! [tlas inst-id]
+    (when (and (>= inst-id 0) (< inst-id (Array.length (TlasIndex.entries tlas))))
+      (let [old @(Array.unsafe-nth (TlasIndex.entries tlas) inst-id)]
+        (when @(TlasEntry.active &old)
+          (do
+            (BVH.remove! (TlasIndex.bvh tlas) @(TlasEntry.bvh-proxy &old))
+            (TlasEntry.set-active! &old false)
+            (TlasEntry.set-bvh-proxy! &old -1)
+            (Array.aset! (TlasIndex.entries tlas) inst-id old)
+            (Array.push-back! (TlasIndex.free-slots tlas) inst-id)
+            (TlasIndex.set-live-count! tlas (- @(TlasIndex.live-count tlas) 1)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Multi-Scale & Rotated Coordinate Transforms (`World <-> BLAS Local Voxels`)
+  ;; ---------------------------------------------------------------------------
+  ;; Maps a world-space point `p-world` into continuous `[0 .. grid_dim]^3` local voxel space of `inst-id`.
+  (defn world->local-voxel [tlas inst-id p-world]
+    (let [e    (Array.unsafe-nth (TlasIndex.entries tlas) inst-id)
+          rel  (Vector3.sub p-world (TlasEntry.pos e))
+          loc  (Quaternion.rotate (TlasEntry.inv-rot e) &rel)
+          half (* 0.5 (Double.from-int @(TlasEntry.grid-dim e)))
+          ivs  @(TlasEntry.inv-voxel e)]
+      (Vector3.init (+ (* @(Vector3.x &loc) ivs) half)
+                    (+ (* @(Vector3.y &loc) ivs) half)
+                    (+ (* @(Vector3.z &loc) ivs) half))))
+
+  ;; Maps continuous `[0 .. grid_dim]^3` local voxel point `p-local` of `inst-id` back to world space.
+  (defn local-voxel->world [tlas inst-id p-local]
+    (let [e    (Array.unsafe-nth (TlasIndex.entries tlas) inst-id)
+          half (* 0.5 (Double.from-int @(TlasEntry.grid-dim e)))
+          vs   @(TlasEntry.voxel-size e)
+          centered (Vector3.init (* (- @(Vector3.x p-local) half) vs)
+                                 (* (- @(Vector3.y p-local) half) vs)
+                                 (* (- @(Vector3.z p-local) half) vs))
+          wrel (Quaternion.rotate (TlasEntry.rot e) &centered)]
+      (Vector3.add (TlasEntry.pos e) &wrel)))
+
+  ;; Direct cross-scale / cross-rotation mapping from local voxel space of `src-inst`
+  ;; into local voxel space of `dst-inst` (e.g. `256^3` rotated Matter voxel -> `64^3` 4x-coarser Heat voxel!).
+  (defn map-voxel-between [tlas src-inst dst-inst src-local]
+    (let [pw (local-voxel->world tlas src-inst src-local)]
+      (world->local-voxel tlas dst-inst &pw)))
+
+  ;; Transforms a world-space gravity/field vector into the rotated local frame of `inst-id`
+  (defn world-dir->local [tlas inst-id dir-world]
+    (let [e (Array.unsafe-nth (TlasIndex.entries tlas) inst-id)]
+      (Quaternion.rotate (TlasEntry.inv-rot e) dir-world)))
+
+  (defn local-dir->world [tlas inst-id dir-local]
+    (let [e (Array.unsafe-nth (TlasIndex.entries tlas) inst-id)]
+      (Quaternion.rotate (TlasEntry.rot e) dir-local)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Layer-Filtered Spatial Queries (`AABB` & Point)
+  ;; ---------------------------------------------------------------------------
+  (defn query-aabb-layers-into! [tlas query-box layer-mask out]
+    (let [raw (the (Array Int) [])]
+      (do
+        (BVH.query-aabb-into! (TlasIndex.bvh tlas) query-box &raw)
+        (for [i 0 (Array.length &raw)]
+          (let [id @(Array.unsafe-nth &raw i)
+                e  (Array.unsafe-nth (TlasIndex.entries tlas) id)]
+            (when (and @(TlasEntry.active e)
+                       (/= (Int.bit-and @(TlasEntry.layer-mask e) layer-mask) 0))
+              (Array.push-back! out id)))))))
+
+  (defn query-point-layers-into! [tlas pt layer-mask out]
+    (let [eps (Vector3.init 0.0001 0.0001 0.0001)
+          box (AABB.init (Vector3.sub pt &eps) (Vector3.add pt &eps))]
+      (query-aabb-layers-into! tlas &box layer-mask out)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; World-Space Ordered `BVH -> PyramidBlas64` Raycaster
+  ;; ---------------------------------------------------------------------------
+  (defn raycast-pyramids [tlas blas-array ring-pool origin dir max-dist layer-mask]
+    (let [nrm-d (Vector3.normalize dir)
+          cands (the (Array Int) [])
+          best  (TlasWorldHit.miss)]
+      (do
+        (BVH.raycast-leaves-into! (TlasIndex.bvh tlas) origin &nrm-d max-dist &cands)
+        (for [i 0 (Array.length &cands)]
+          (let [inst-id @(Array.unsafe-nth &cands i)
+                e       (Array.unsafe-nth (TlasIndex.entries tlas) inst-id)]
+            (when (and @(TlasEntry.active e)
+                       (/= (Int.bit-and @(TlasEntry.layer-mask e) layer-mask) 0))
+              (let [bid @(TlasEntry.blas-id e)]
+                (when (and (>= bid 0) (< bid (Array.length blas-array)))
+                  (let [cur-max (if @(TlasWorldHit.hit &best) @(TlasWorldHit.t-world &best) max-dist)
+                        ro-loc  (world->local-voxel tlas inst-id origin)
+                        rd-loc  (world-dir->local tlas inst-id &nrm-d)
+                        tmax-v  (* cur-max @(TlasEntry.inv-voxel e))
+                        lhit    (PyramidBlas64.raycast-local
+                                  (Array.unsafe-nth blas-array bid)
+                                  ring-pool
+                                  @(Vector3.x &ro-loc) @(Vector3.y &ro-loc) @(Vector3.z &ro-loc)
+                                  @(Vector3.x &rd-loc) @(Vector3.y &rd-loc) @(Vector3.z &rd-loc)
+                                  tmax-v)]
+                    (when @(BlasRayHit.hit &lhit)
+                      (let [tw (* @(BlasRayHit.t &lhit) @(TlasEntry.voxel-size e))]
+                        (when (< tw cur-max)
+                          (let [lnrm (Vector3.init @(BlasRayHit.nx &lhit) @(BlasRayHit.ny &lhit) @(BlasRayHit.nz &lhit))
+                                wnrm (local-dir->world tlas inst-id &lnrm)
+                                wpt  (Vector3.add origin &(Vector3.mul &nrm-d tw))]
+                            (set! best (TlasWorldHit.init
+                                         true
+                                         inst-id
+                                         bid
+                                         @(TlasEntry.entity-id e)
+                                         tw
+                                         wpt
+                                         wnrm
+                                         @(BlasRayHit.vx &lhit)
+                                         @(BlasRayHit.vy &lhit)
+                                         @(BlasRayHit.vz &lhit)
+                                         @(BlasRayHit.payload &lhit)
+                                         @(BlasRayHit.steps &lhit)))))))))))))
+        best)))
+
+  ;; Pack active TLAS instances (matching `layer-mask`) into a contiguous 16-Float (`64-byte`) GPU table.
+  ;; Returns number of packed instances.
+  (defn pack-gpu-instances! [tlas layer-mask out-floats]
+    (let [n   (Array.length (TlasIndex.entries tlas))
+          cnt 0]
+      (do
+        (while (> (Array.length out-floats) 0)
+          (ignore (Array.pop-back! out-floats)))
+        (for [i 0 n]
+          (let [e (Array.unsafe-nth (TlasIndex.entries tlas) i)]
+            (when (and @(TlasEntry.active e)
+                       (/= (Int.bit-and @(TlasEntry.layer-mask e) layer-mask) 0))
+              (let [p  (TlasEntry.pos e)
+                    q  (TlasEntry.rot e)
+                    iq (TlasEntry.inv-rot e)]
+                (do
+                  ;; vec4 0: pos_world.xyz, voxel_size
+                  (Array.push-back! out-floats (Double.to-float @(Vector3.x p)))
+                  (Array.push-back! out-floats (Double.to-float @(Vector3.y p)))
+                  (Array.push-back! out-floats (Double.to-float @(Vector3.z p)))
+                  (Array.push-back! out-floats (Double.to-float @(TlasEntry.voxel-size e)))
+                  ;; vec4 1: rot.xyzw
+                  (Array.push-back! out-floats (Double.to-float @(Quaternion.x q)))
+                  (Array.push-back! out-floats (Double.to-float @(Quaternion.y q)))
+                  (Array.push-back! out-floats (Double.to-float @(Quaternion.z q)))
+                  (Array.push-back! out-floats (Double.to-float @(Quaternion.w q)))
+                  ;; vec4 2: inv_rot.xyzw
+                  (Array.push-back! out-floats (Double.to-float @(Quaternion.x iq)))
+                  (Array.push-back! out-floats (Double.to-float @(Quaternion.y iq)))
+                  (Array.push-back! out-floats (Double.to-float @(Quaternion.z iq)))
+                  (Array.push-back! out-floats (Double.to-float @(Quaternion.w iq)))
+                  ;; vec4 3: grid_dim_f32, bitcast(blas_id), bitcast(layer_mask), half_ext
+                  (Array.push-back! out-floats (Float.from-int @(TlasEntry.grid-dim e)))
+                  (Array.push-back! out-floats (ctlas-u32-as-f32 @(TlasEntry.blas-id e)))
+                  (Array.push-back! out-floats (ctlas-u32-as-f32 @(TlasEntry.layer-mask e)))
+                  (Array.push-back! out-floats (Double.to-float @(TlasEntry.half-ext e)))
+                  (set! cnt (+ cnt 1)))))))
+        cnt)))
+)

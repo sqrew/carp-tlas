@@ -1,0 +1,32 @@
+;; =============================================================================
+;; carp-tlas / tlas_ecs.carp
+;; Seamless Bridge between `carp-ecs-lite` Entities and `TlasIndex`
+;; =============================================================================
+
+(load-once "../carp-ecs-lite/src/ecs.carp")
+(load-once "tlas_core.carp")
+
+;; Component tracking an entity's live `inst-id` inside `TlasIndex` (`-1` = not yet indexed)
+(deftype TlasLink [
+  inst-id Int
+])
+
+(defmodule TlasLink
+  (defn zero [] (TlasLink.init -1))
+  (implements zero TlasLink.zero)
+)
+
+(defmodule TlasECS
+  ;; Sync or insert a single entity's `TlasPlacement` into `tlas`, returning its `TlasLink`
+  (defn sync-entity-placement! [tlas entity-id placement existing-link]
+    (let [cur-id @(TlasLink.inst-id existing-link)]
+      (if (>= cur-id 0)
+        (do
+          (TlasIndex.update-pose! tlas cur-id
+                                  (TlasPlacement.pos placement)
+                                  (TlasPlacement.rot placement)
+                                  @(TlasPlacement.voxel-size placement))
+          @existing-link)
+        (let [nid (TlasIndex.add-placement! tlas placement entity-id)]
+          (TlasLink.init nid)))))
+)

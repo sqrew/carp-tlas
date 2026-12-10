@@ -1,0 +1,289 @@
+;; =============================================================================
+;; carp-tlas / tlas_wgsl.carp
+;; Composable Dawn/Tint-Strict WGSL Multi-Scale Instance Transforms &
+;; `80-Byte` `CWBVH8` Front-to-Back Priority-Stack Ray Traversal
+;; =============================================================================
+
+(defmodule TlasWGSL
+  (defn instance-transforms-wgsl []
+    (String.copy "
+// --- carp-tlas: 64-Byte TlasInstanceGPU & Multi-Scale Coordinate Transforms ---
+struct TlasInstanceGPU {
+    pos_vs:   vec4<f32>, // xyz = world center, w = voxel_size (meters/voxel)
+    rot:      vec4<f32>, // Local -> World unit quaternion
+    inv_rot:  vec4<f32>, // World -> Local unit quaternion
+    meta_ext: vec4<f32>, // x = f32(grid_dim), y = bitcast<f32>(blas_id), z = bitcast<f32>(layer_mask), w = half_ext
+}
+
+fn ctlas_quat_rot(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+fn ctlas_world_to_local(inst: TlasInstanceGPU, p_world: vec3<f32>) -> vec3<f32> {
+    let loc  = ctlas_quat_rot(inst.inv_rot, p_world - inst.pos_vs.xyz);
+    let half = 0.5 * inst.meta_ext.x;
+    return loc / max(inst.pos_vs.w, 1.0e-6) + vec3<f32>(half);
+}
+
+fn ctlas_local_to_world(inst: TlasInstanceGPU, p_local: vec3<f32>) -> vec3<f32> {
+    let half     = 0.5 * inst.meta_ext.x;
+    let centered = (p_local - vec3<f32>(half)) * inst.pos_vs.w;
+    return inst.pos_vs.xyz + ctlas_quat_rot(inst.rot, centered);
+}
+
+fn ctlas_map_voxel_between(src: TlasInstanceGPU, dst: TlasInstanceGPU, src_local: vec3<f32>) -> vec3<f32> {
+    return ctlas_world_to_local(dst, ctlas_local_to_world(src, src_local));
+}
+"))
+
+  ;; Standalone `80-Byte` `Cwbvh8NodeGPU` struct & lossless `e8` power-of-2 child slab helpers
+  (defn cwbvh8-node-wgsl []
+    (String.copy "
+// --- carp-tlas: 80-Byte Compressed Wide 8-Way BVH (CWBVH8) Node & Slab Primitives ---
+struct Cwbvh8NodeGPU {
+    v0: vec4<f32>, // xyz = pmin.xyz, w = bitcast<f32>(ex_u8 | (ey_u8 << 8u) | (ez_u8 << 16u) | (child_mask8 << 24u))
+    v1: vec4<u32>, // x = imask8, y = child_base32, z = prim_base32, w = mlas_node_id32
+    v2: vec4<u32>, // x = qlox_0_3, y = qlox_4_7, z = qhix_0_3, w = qhix_4_7
+    v3: vec4<u32>, // x = qloy_0_3, y = qloy_4_7, z = qhiy_0_3, w = qhiy_4_7
+    v4: vec4<u32>, // x = qloz_0_3, y = qloz_4_7, z = qhiz_0_3, w = qhiz_4_7
+}
+
+fn ctlas_cwbvh8_inv_dir(rd: vec3<f32>) -> vec3<f32> {
+    let sx = select(1.0, -1.0, rd.x < 0.0);
+    let sy = select(1.0, -1.0, rd.y < 0.0);
+    let sz = select(1.0, -1.0, rd.z < 0.0);
+    return vec3<f32>(
+        select(1.0 / rd.x, sx * 1.0e19, abs(rd.x) < 1.0e-19),
+        select(1.0 / rd.y, sy * 1.0e19, abs(rd.y) < 1.0e-19),
+        select(1.0 / rd.z, sz * 1.0e19, abs(rd.z) < 1.0e-19)
+    );
+}
+
+fn ctlas_cwbvh8_extract_byte(w_lo: u32, w_hi: u32, idx: u32) -> f32 {
+    let w     = select(w_lo, w_hi, idx >= 4u);
+    let shift = (idx & 3u) * 8u;
+    return f32((w >> shift) & 0xFFu);
+}
+
+fn ctlas_cwbvh8_e8_step(meta_bits: u32) -> vec3<f32> {
+    let ex = (meta_bits & 0xFFu) << 23u;
+    let ey = ((meta_bits >> 8u) & 0xFFu) << 23u;
+    let ez = ((meta_bits >> 16u) & 0xFFu) << 23u;
+    return vec3<f32>(bitcast<f32>(ex), bitcast<f32>(ey), bitcast<f32>(ez));
+}
+
+fn ctlas_cwbvh8_slab_axis(ro_a: f32, inv_da: f32, bmin_a: f32, bmax_a: f32, max_t: f32) -> vec2<f32> {
+    if (abs(inv_da) >= 1.0e18) {
+        if (ro_a < bmin_a || ro_a > bmax_a) {
+            return vec2<f32>(1.0e30, -1.0e30);
+        }
+        return vec2<f32>(0.0, max_t);
+    }
+    let t0 = (bmin_a - ro_a) * inv_da;
+    let t1 = (bmax_a - ro_a) * inv_da;
+    let lo = min(t0, t1);
+    var hi = max(t0, t1);
+    if (hi > 0.0) {
+        hi = hi * 1.00000048;
+    }
+    return vec2<f32>(lo, hi);
+}
+
+fn ctlas_cwbvh8_child_t(node: Cwbvh8NodeGPU, c: u32, ro: vec3<f32>, inv_d: vec3<f32>, max_t: f32) -> vec2<f32> {
+    let meta_bits = bitcast<u32>(node.v0.w);
+    let qstep     = ctlas_cwbvh8_e8_step(meta_bits);
+    let pmin      = node.v0.xyz;
+
+    let bmin = pmin + vec3<f32>(
+        ctlas_cwbvh8_extract_byte(node.v2.x, node.v2.y, c),
+        ctlas_cwbvh8_extract_byte(node.v3.x, node.v3.y, c),
+        ctlas_cwbvh8_extract_byte(node.v4.x, node.v4.y, c)
+    ) * qstep;
+
+    let bmax = pmin + vec3<f32>(
+        ctlas_cwbvh8_extract_byte(node.v2.z, node.v2.w, c),
+        ctlas_cwbvh8_extract_byte(node.v3.z, node.v3.w, c),
+        ctlas_cwbvh8_extract_byte(node.v4.z, node.v4.w, c)
+    ) * qstep;
+
+    let sx = ctlas_cwbvh8_slab_axis(ro.x, inv_d.x, bmin.x, bmax.x, max_t);
+    let sy = ctlas_cwbvh8_slab_axis(ro.y, inv_d.y, bmin.y, bmax.y, max_t);
+    let sz = ctlas_cwbvh8_slab_axis(ro.z, inv_d.z, bmin.z, bmax.z, max_t);
+
+    let t_near = max(0.0, max(sx.x, max(sy.x, sz.x)));
+    let t_far  = min(max_t, min(sx.y, min(sy.y, sz.y)));
+    return vec2<f32>(t_near, t_far);
+}
+
+fn ctlas_cwbvh8_init_stack(
+    stack_id:  ptr<function, array<u32, 24>>,
+    stack_t:   ptr<function, array<f32, 24>>,
+    sp:        ptr<function, u32>,
+    num_nodes: u32
+) {
+    (*stack_id)[0u] = 0u;
+    (*stack_t)[0u]  = 0.0;
+    *sp = select(0u, 1u, num_nodes > 0u);
+}
+"))
+
+  ;; Dawn/Tint-strict Front-to-Back Ordered `CWBVH8` Traversal WGSL over `nodes-var-name` (`array<Cwbvh8NodeGPU>`)
+  ;; and `prims-var-name` (`array<u32>`):
+  ;;   - `ctlas_cwbvh8_next_leaf(...)`       : Stateful `O(log_8 N)` priority-stack iterator (`0` candidate cap, live `cur_best_t` pruning!)
+  ;;   - `ctlas_cwbvh8_collect_ray_hits(...)`: Front-to-back ordered 32-hit collector built on `ctlas_cwbvh8_next_leaf`
+  (defn cwbvh8-traversal-wgsl [nodes-var-name prims-var-name]
+    (let [nv (String.copy nodes-var-name)
+          pv (String.copy prims-var-name)]
+      (String.concat &[
+        (cwbvh8-node-wgsl)
+        @"\n// Stateful Front-to-Back CWBVH8 Priority-Stack Stepper (`24`-entry stack, `0` candidate cap!)\n"
+        @"fn ctlas_cwbvh8_next_leaf(\n"
+        @"    num_nodes:   u32,\n"
+        @"    ro:          vec3<f32>,\n"
+        @"    inv_d:       vec3<f32>,\n"
+        @"    cur_best_t:  f32,\n"
+        @"    stack_id:    ptr<function, array<u32, 24>>,\n"
+        @"    stack_t:     ptr<function, array<f32, 24>>,\n"
+        @"    sp:          ptr<function, u32>,\n"
+        @"    out_inst_id: ptr<function, u32>,\n"
+        @"    out_tnear:   ptr<function, f32>\n"
+        @") -> bool {\n"
+        @"    if (num_nodes == 0u) {\n"
+        @"        *sp = 0u;\n"
+        @"        return false;\n"
+        @"    }\n"
+        @"    var guard: u32 = 0u;\n"
+        @"    while (*sp > 0u && guard < 4096u) {\n"
+        @"        guard = guard + 1u;\n"
+        @"        let top = *sp - 1u;\n"
+        @"        *sp = top;\n"
+        @"        let entry   = (*stack_id)[top];\n"
+        @"        let entry_t = (*stack_t)[top];\n"
+        @"        if (entry_t >= cur_best_t) {\n"
+        @"            continue;\n"
+        @"        }\n"
+        @"        let node_idx = entry & 0x00FFFFFFu;\n"
+        @"        if (node_idx >= num_nodes) {\n"
+        @"            continue;\n"
+        @"        }\n"
+        @"        let node       = " (String.copy &nv) @"[node_idx];\n"
+        @"        let child_mask = (bitcast<u32>(node.v0.w) >> 24u) & 0xFFu;\n"
+        @"        let rem_in     = (entry >> 24u) & 0xFFu;\n"
+        @"        let test_mask  = select(rem_in, child_mask, rem_in == 0u);\n\n"
+        @"        var hit_mask:  u32  = 0u;\n"
+        @"        var has_best:  bool = false;\n"
+        @"        var best_c:    u32  = 0u;\n"
+        @"        var best_tn:   f32  = 1.0e30;\n"
+        @"        var second_tn: f32  = 1.0e30;\n\n"
+        @"        for (var c: u32 = 0u; c < 8u; c = c + 1u) {\n"
+        @"            let bit = 1u << c;\n"
+        @"            if ((test_mask & bit) != 0u) {\n"
+        @"                let tf2 = ctlas_cwbvh8_child_t(node, c, ro, inv_d, cur_best_t);\n"
+        @"                if (tf2.x <= tf2.y && tf2.x < cur_best_t) {\n"
+        @"                    hit_mask = hit_mask | bit;\n"
+        @"                    if (!has_best || tf2.x < best_tn) {\n"
+        @"                        second_tn = best_tn;\n"
+        @"                        best_tn   = tf2.x;\n"
+        @"                        best_c    = c;\n"
+        @"                        has_best  = true;\n"
+        @"                    } else if (tf2.x < second_tn) {\n"
+        @"                        second_tn = tf2.x;\n"
+        @"                    }\n"
+        @"                }\n"
+        @"            }\n"
+        @"        }\n\n"
+        @"        if (!has_best) {\n"
+        @"            continue;\n"
+        @"        }\n\n"
+        @"        let cur_sp  = *sp;\n"
+        @"        let sort_pq = cur_sp < 15u;\n"
+        @"        if (sort_pq && cur_sp > 0u && best_tn > (*stack_t)[cur_sp - 1u]) {\n"
+        @"            let def_id = (hit_mask << 24u) | node_idx;\n"
+        @"            var pos: u32 = cur_sp;\n"
+        @"            while (pos > 0u && (*stack_t)[pos - 1u] < best_tn) {\n"
+        @"                (*stack_id)[pos] = (*stack_id)[pos - 1u];\n"
+        @"                (*stack_t)[pos]  = (*stack_t)[pos - 1u];\n"
+        @"                pos = pos - 1u;\n"
+        @"            }\n"
+        @"            (*stack_id)[pos] = def_id;\n"
+        @"            (*stack_t)[pos]  = best_tn;\n"
+        @"            *sp = cur_sp + 1u;\n"
+        @"            continue;\n"
+        @"        }\n\n"
+        @"        let best_bit   = 1u << best_c;\n"
+        @"        let after_mask = hit_mask & (~best_bit);\n"
+        @"        if (after_mask != 0u && *sp < 24u) {\n"
+        @"            let rem_id = (after_mask << 24u) | node_idx;\n"
+        @"            let s0 = *sp;\n"
+        @"            if (sort_pq) {\n"
+        @"                var pos: u32 = s0;\n"
+        @"                while (pos > 0u && (*stack_t)[pos - 1u] < second_tn) {\n"
+        @"                    (*stack_id)[pos] = (*stack_id)[pos - 1u];\n"
+        @"                    (*stack_t)[pos]  = (*stack_t)[pos - 1u];\n"
+        @"                    pos = pos - 1u;\n"
+        @"                }\n"
+        @"                (*stack_id)[pos] = rem_id;\n"
+        @"                (*stack_t)[pos]  = second_tn;\n"
+        @"            } else {\n"
+        @"                (*stack_id)[s0] = rem_id;\n"
+        @"                (*stack_t)[s0]  = second_tn;\n"
+        @"            }\n"
+        @"            *sp = s0 + 1u;\n"
+        @"        }\n\n"
+        @"        let imask = node.v1.x & 0xFFu;\n"
+        @"        if ((imask & best_bit) != 0u) {\n"
+        @"            if (*sp < 24u) {\n"
+        @"                let ioff       = countOneBits(imask & (best_bit - 1u));\n"
+        @"                let child_node = (node.v1.y + ioff) & 0x00FFFFFFu;\n"
+        @"                let s1 = *sp;\n"
+        @"                if (sort_pq) {\n"
+        @"                    var pos: u32 = s1;\n"
+        @"                    while (pos > 0u && (*stack_t)[pos - 1u] < best_tn) {\n"
+        @"                        (*stack_id)[pos] = (*stack_id)[pos - 1u];\n"
+        @"                        (*stack_t)[pos]  = (*stack_t)[pos - 1u];\n"
+        @"                        pos = pos - 1u;\n"
+        @"                    }\n"
+        @"                    (*stack_id)[pos] = child_node;\n"
+        @"                    (*stack_t)[pos]  = best_tn;\n"
+        @"                } else {\n"
+        @"                    (*stack_id)[s1] = child_node;\n"
+        @"                    (*stack_t)[s1]  = best_tn;\n"
+        @"                }\n"
+        @"                *sp = s1 + 1u;\n"
+        @"            }\n"
+        @"        } else {\n"
+        @"            let leaf_mask = child_mask & (~imask);\n"
+        @"            let loff      = countOneBits(leaf_mask & (best_bit - 1u));\n"
+        @"            *out_inst_id  = " (String.copy &pv) @"[node.v1.z + loff];\n"
+        @"            *out_tnear    = best_tn;\n"
+        @"            return true;\n"
+        @"        }\n"
+        @"    }\n"
+        @"    return false;\n"
+        @"}\n\n"
+        @"fn ctlas_cwbvh8_collect_ray_hits(\n"
+        @"    num_nodes: u32,\n"
+        @"    ro:        vec3<f32>,\n"
+        @"    rd:        vec3<f32>,\n"
+        @"    max_t:     f32,\n"
+        @"    out_insts: ptr<function, array<u32, 32>>,\n"
+        @"    out_tnear: ptr<function, array<f32, 32>>\n"
+        @") -> u32 {\n"
+        @"    let inv_d = ctlas_cwbvh8_inv_dir(normalize(rd));\n"
+        @"    var stack_id: array<u32, 24>;\n"
+        @"    var stack_t:  array<f32, 24>;\n"
+        @"    var sp:       u32 = 0u;\n"
+        @"    ctlas_cwbvh8_init_stack(&stack_id, &stack_t, &sp, num_nodes);\n"
+        @"    var cnt: u32 = 0u;\n"
+        @"    var inst_id: u32 = 0u;\n"
+        @"    var tnear:   f32 = 0.0;\n"
+        @"    while (cnt < 32u && ctlas_cwbvh8_next_leaf(num_nodes, ro, inv_d, max_t, &stack_id, &stack_t, &sp, &inst_id, &tnear)) {\n"
+        @"        (*out_insts)[cnt] = inst_id;\n"
+        @"        (*out_tnear)[cnt] = tnear;\n"
+        @"        cnt = cnt + 1u;\n"
+        @"    }\n"
+        @"    return cnt;\n"
+        @"}\n"
+      ])))
+)

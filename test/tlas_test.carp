@@ -1,0 +1,514 @@
+;; =============================================================================
+;; carp-tlas / test/tlas_test.carp
+;; `--log-memory` + Radeon RX 580 WGSL Unit Suite for Multi-Scale World `TLAS`,
+;; `80-Byte` `CWBVH8` (`1,000`-Instance SAH + `e8` `u8` Parity), `carp-ecs-lite`
+;; Sync, Cross-Scale `256^3 <-> 64^3` Field Mapping & Ordered World Raycasting
+;; =============================================================================
+
+(load "Test.carp")
+(use Test)
+(load "WGPU.carp")
+(load "../carp-tlas.carp")
+
+(use ECS)
+(use Double)
+(use Vector3)
+(use Quaternion)
+(use Geometry)
+
+;; Register a real `carp-ecs-lite` World with `BlasRef`, `TlasPlacement`, and `TlasLink`!
+(ECS.defworld SpatialWorld BlasRef TlasPlacement TlasLink)
+
+(defn approx= [a b eps]
+  (< (Double.abs (- a b)) eps))
+
+;; Deterministic LCG PRNG (`[0.0 .. 1.0)`) for reproducible 1,000-instance 3D stress testing
+(defn prng-step [seed-ref]
+  (let [ cur @(Array.unsafe-nth seed-ref 0)
+         nxt (Int.bit-and (+ (* cur 1664525) 1013904223) 2147483647)]
+    (do
+      (Array.aset! seed-ref 0 nxt)
+      (/ (Double.from-int nxt) 2147483648.0))))
+
+(defn prng-range [seed-ref lo hi]
+  (+ lo (* (- hi lo) (prng-step seed-ref))))
+
+(defn array-contains-int? [arr target]
+  (let [n     (Array.length arr)
+        found false]
+    (do
+      (for [i 0 n]
+        (when (= @(Array.unsafe-nth arr i) target)
+          (set! found true)))
+      found)))
+
+;; Brute-force `O(N)` exact world raycaster over all active `TlasIndex` `PyramidBlas64` instances
+(defn brute-force-raycast-pyramids [tlas blas-array ring-pool origin dir max-dist layer-mask]
+  (let [nrm-d (Vector3.normalize dir)
+        ents  (TlasIndex.entries tlas)
+        n     (Array.length ents)
+        best  (TlasWorldHit.miss)]
+    (do
+      (for [inst-id 0 n]
+        (let [e (Array.unsafe-nth ents inst-id)]
+          (when (and @(TlasEntry.active e)
+                     (/= (Int.bit-and @(TlasEntry.layer-mask e) layer-mask) 0))
+            (let [bid @(TlasEntry.blas-id e)]
+              (when (and (>= bid 0) (< bid (Array.length blas-array)))
+                (let [cur-max (if @(TlasWorldHit.hit &best) @(TlasWorldHit.t-world &best) max-dist)
+                      ro-loc  (TlasIndex.world->local-voxel tlas inst-id origin)
+                      rd-loc  (TlasIndex.world-dir->local tlas inst-id &nrm-d)
+                      tmax-v  (* cur-max @(TlasEntry.inv-voxel e))
+                      lhit    (PyramidBlas64.raycast-local
+                                (Array.unsafe-nth blas-array bid)
+                                ring-pool
+                                @(Vector3.x &ro-loc) @(Vector3.y &ro-loc) @(Vector3.z &ro-loc)
+                                @(Vector3.x &rd-loc) @(Vector3.y &rd-loc) @(Vector3.z &rd-loc)
+                                tmax-v)]
+                  (when @(BlasRayHit.hit &lhit)
+                    (let [tw (* @(BlasRayHit.t &lhit) @(TlasEntry.voxel-size e))]
+                      (when (< tw cur-max)
+                        (let [lnrm (Vector3.init @(BlasRayHit.nx &lhit) @(BlasRayHit.ny &lhit) @(BlasRayHit.nz &lhit))
+                              wnrm (TlasIndex.local-dir->world tlas inst-id &lnrm)
+                              wpt  (Vector3.add origin &(Vector3.mul &nrm-d tw))]
+                          (set! best (TlasWorldHit.init
+                                       true
+                                       inst-id
+                                       bid
+                                       @(TlasEntry.entity-id e)
+                                       tw
+                                       wpt
+                                       wnrm
+                                       @(BlasRayHit.vx &lhit)
+                                       @(BlasRayHit.vy &lhit)
+                                       @(BlasRayHit.vz &lhit)
+                                       @(BlasRayHit.payload &lhit)
+                                       @(BlasRayHit.steps &lhit)))))))))))))
+      best)))
+
+;; Brute-force `O(N)` exact AABB overlap query over all active `TlasIndex` instances
+(defn brute-force-query-aabb! [tlas query-box layer-mask out-ids]
+  (let [ents (TlasIndex.entries tlas)
+        n    (Array.length ents)
+        qmin (AABB.min query-box)
+        qmax (AABB.max query-box)]
+    (for [i 0 n]
+      (let [e (Array.unsafe-nth ents i)]
+        (when (and @(TlasEntry.active e)
+                   (/= (Int.bit-and @(TlasEntry.layer-mask e) layer-mask) 0))
+          (let [ebox (TlasIndex.compute-obb-aabb (TlasEntry.pos e) (TlasEntry.rot e) @(TlasEntry.half-ext e))
+                emin (AABB.min &ebox)
+                emax (AABB.max &ebox)]
+            (when (and (<= @(Vector3.x emin) @(Vector3.x qmax)) (>= @(Vector3.x emax) @(Vector3.x qmin))
+                       (<= @(Vector3.y emin) @(Vector3.y qmax)) (>= @(Vector3.y emax) @(Vector3.y qmin))
+                       (<= @(Vector3.z emin) @(Vector3.z qmax)) (>= @(Vector3.z emax) @(Vector3.z qmin)))
+              (Array.push-back! out-ids i))))))))
+
+(defn main []
+  (let [state (Test.State.init 0 0)]
+    (do
+      ;; =======================================================================
+      ;; Part A: Original 16-Assertion Multi-Scale World TLAS + ECS Suite
+      ;; =======================================================================
+      (let [world (SpatialWorld.new)
+            tlas  (TlasIndex.new 0.10)
+            rpool (RingPool.new 64 256)
+            ;; BLAS 0: 256^3 fine Matter grid (voxel_size = 0.05m => 12.8m cube)
+            ;; BLAS 1: 64^3 4x-coarser Heat field (voxel_size = 0.20m => exact same 12.8m cube!)
+            ;; BLAS 2: 16^3 small floating prop offset along +Z
+            blases [(PyramidBlas64.new &rpool 256 1)
+                    (PyramidBlas64.new &rpool 64  1)
+                    (PyramidBlas64.new &rpool 16  1)]
+            e-mat  (SpatialWorld.create-entity! &world)
+            e-heat (SpatialWorld.create-entity! &world)
+            e-prop (SpatialWorld.create-entity! &world)
+            ;; Rotate Matter BLAS by +90 deg (pi/2) around Z axis!
+            q90z   (Quaternion.from-axis-angle (Vector3.init 0.0 0.0 1.0) 1.5707963267948966)]
+        (do
+          ;; Populate voxels in Matter BLAS (0), Heat BLAS (1), and Prop BLAS (2)
+          (PyramidBlas64.fill-uniform-folded! (Array.unsafe-nth &blases 1) &rpool (cslab-i2u 2930))
+          (PyramidBlas64.set-u32! (Array.unsafe-nth &blases 1) &rpool 48 32 32 (cslab-i2u 18000) false true)
+
+          (PyramidBlas64.set-u32! (Array.unsafe-nth &blases 0) &rpool 128 128 128 (cslab-i2u 7) true false)
+          (PyramidBlas64.set-u32! (Array.unsafe-nth &blases 2) &rpool 8   8   2   (cslab-i2u 9) true false)
+
+          ;; Attach ECS components to all 3 entities
+          (ECS.add-component! &world &e-mat  (BlasRef.init 0 2))
+          (ECS.add-component! &world &e-mat
+            (TlasPlacement.init (Vector3.init 0.0 0.0 0.0) q90z 0.05 256 0 TLAS_LAYER_MATTER))
+          (ECS.add-component! &world &e-mat  (TlasLink.zero))
+
+          (ECS.add-component! &world &e-heat (BlasRef.init 1 2))
+          (ECS.add-component! &world &e-heat
+            (TlasPlacement.init (Vector3.init 0.0 0.0 0.0) (Quaternion.identity) 0.20 64 1 TLAS_LAYER_HEAT))
+          (ECS.add-component! &world &e-heat (TlasLink.zero))
+
+          (ECS.add-component! &world &e-prop (BlasRef.init 2 2))
+          (ECS.add-component! &world &e-prop
+            (TlasPlacement.init (Vector3.init 0.0 0.0 -10.0) (Quaternion.identity) 0.10 16 2 TLAS_LAYER_MATTER))
+          (ECS.add-component! &world &e-prop (TlasLink.zero))
+
+          ;; Run ECS -> TLAS synchronization query!
+          (ECS.query &world
+                     (ent (pl TlasPlacement) (lnk TlasLink))
+                     (let [eid  (cslab-u2i (ECS.Entity.id &ent))
+                           nlnk (TlasECS.sync-entity-placement! &tlas eid pl lnk)]
+                       (ECS.add-component! &world &ent nlnk)))
+
+          (set! state (Test.assert-equal &state 3 @(TlasIndex.live-count &tlas)
+                        "ECS query syncs all 3 entities into TlasIndex BVH"))
+
+          ;; Extract synced TLAS instance IDs
+          (let [lnk-mat  (Maybe.unsafe-from (the (Maybe TlasLink) (ECS.get-component &world &e-mat)))
+                lnk-heat (Maybe.unsafe-from (the (Maybe TlasLink) (ECS.get-component &world &e-heat)))
+                id-mat   @(TlasLink.inst-id &lnk-mat)
+                id-heat  @(TlasLink.inst-id &lnk-heat)]
+            (do
+              ;; 1. Cross-scale + 90-deg rotation coordinate mapping!
+              (let [target-heat-loc (Vector3.init 48.5 32.5 32.5)
+                    pw              (TlasIndex.local-voxel->world &tlas id-heat &target-heat-loc)
+                    mat-loc         (TlasIndex.world->local-voxel &tlas id-mat &pw)
+                    back-to-heat    (TlasIndex.map-voxel-between &tlas id-mat id-heat &mat-loc)
+                    sampled-t       (PyramidBlas64.sample-scalar-trilinear
+                                      (Array.unsafe-nth &blases 1) &rpool
+                                      @(Vector3.x &back-to-heat)
+                                      @(Vector3.y &back-to-heat)
+                                      @(Vector3.z &back-to-heat)
+                                      2930.0)]
+                (do
+                  (set! state (Test.assert-true &state (approx= @(Vector3.x &pw) 3.30 0.0001)
+                                "4x-coarser Heat voxel (48.5,32.5,32.5) maps to world x = +3.30m"))
+                  (set! state (Test.assert-true &state (approx= @(Vector3.y &mat-loc) 62.0 0.001)
+                                "90-deg rotated 256^3 Matter BLAS maps world +3.30m X to local y = 62.0"))
+                  (set! state (Test.assert-true &state (approx= @(Vector3.x &back-to-heat) 48.5 0.0001)
+                                "map-voxel-between (256^3 rotated Matter -> 64^3 Heat) hits exact 48.5"))
+                  (set! state (Test.assert-true &state (approx= sampled-t 18000.0 0.01)
+                                "Matter voxel samples 1800.0 K hot spot from 4x-coarser Heat BLAS"))))
+
+              ;; 2. Layer-filtered point queries at origin `(0, 0, 0)`
+              (let [q-heat (the (Array Int) [])
+                    q-mat  (the (Array Int) [])
+                    orig   (Vector3.init 0.0 0.0 0.0)]
+                (do
+                  (TlasIndex.query-point-layers-into! &tlas &orig TLAS_LAYER_HEAT   &q-heat)
+                  (TlasIndex.query-point-layers-into! &tlas &orig TLAS_LAYER_MATTER &q-mat)
+                  (set! state (Test.assert-equal &state 1 (Array.length &q-heat)
+                                "TLAS_LAYER_HEAT point query returns only the Heat BLAS"))
+                  (set! state (Test.assert-equal &state id-heat @(Array.unsafe-nth &q-heat 0)
+                                "TLAS_LAYER_HEAT query returns exact Heat instance ID"))
+                  (set! state (Test.assert-equal &state 1 (Array.length &q-mat)
+                                "TLAS_LAYER_MATTER point query at origin ignores distant prop & Heat BLAS"))))
+
+              ;; 3. Ordered World-Space Raycast (`z = -20m` shooting `+Z` hits the nearer `z = -10m` prop first!)
+              (let [ro    (Vector3.init 0.05 0.05 -20.0)
+                    rd    (Vector3.init 0.0  0.0  1.0)
+                    whit  (TlasIndex.raycast-pyramids &tlas &blases &rpool &ro &rd 100.0 TLAS_LAYER_MATTER)
+                    bvh8s (TlasIndex.build-cwbvh8 &tlas TLAS_LAYER_MATTER)
+                    chit  (Cwbvh8.raycast-pyramids &bvh8s &tlas &blases &rpool &ro &rd 100.0 TLAS_LAYER_MATTER)]
+                (do
+                  (set! state (Test.assert-true &state @(TlasWorldHit.hit &whit)
+                                "World TLAS raycast hits matter instance"))
+                  (set! state (Test.assert-equal &state 2 @(TlasWorldHit.blas-id &whit)
+                                "Ordered BVH raycast hits nearer z=-10m prop before z=0m crucible"))
+                  (set! state (Test.assert-equal &state 9 (cslab-u2i @(TlasWorldHit.payload &whit))
+                                "World TLAS raycast returns prop payload 9"))
+                  (set! state (Test.assert-true &state (approx= @(Vector3.z (TlasWorldHit.normal &whit)) -1.0 0.001)
+                                "World TLAS raycast transforms hit face normal to world -Z"))
+                  (set! state (Test.assert-true &state
+                                (and @(TlasWorldHit.hit &chit)
+                                     (= @(TlasWorldHit.blas-id &chit) 2)
+                                     (approx= @(TlasWorldHit.t-world &chit) @(TlasWorldHit.t-world &whit) 0.0001))
+                                "CWBVH8 early-out raycast-pyramids matches nearer prop hit identically"))))
+
+              ;; 4. GPU 16-float packing & removal
+              (let [gpu-f (the (Array Float) [])
+                    npack (TlasIndex.pack-gpu-instances! &tlas TLAS_LAYER_ALL &gpu-f)
+                    wgsl  (TlasWGSL.instance-transforms-wgsl)]
+                (do
+                  (set! state (Test.assert-equal &state 3 npack
+                                "pack-gpu-instances! packs all 3 active instances"))
+                  (set! state (Test.assert-equal &state 48 (Array.length &gpu-f)
+                                "pack-gpu-instances! emits 3 * 16 = 48 floats (192 bytes)"))
+                  (set! state (Test.assert-true &state (> (String.length &wgsl) 200)
+                                "TlasWGSL generates cross-instance WGSL coordinate transforms"))))
+
+              ;; Clean up PyramidBlas64 pool slots
+              (for [bi 0 (Array.length &blases)]
+                (PyramidBlas64.clear! (Array.unsafe-nth &blases bi) &rpool))
+              (set! state (Test.assert-equal &state 0 (RingPool.live-count &rpool)
+                            "All RingPool bricks freed after TLAS test"))))))
+
+      ;; =======================================================================
+      ;; Part B: `1,000`-Instance Randomized 3D `CWBVH8` (`80B`/Node, Depth <= 5)
+      ;; 100.0% Exact AABB Query & 50-Ray Hit Parity + `< 8%` Visited Instances
+      ;; =======================================================================
+      (let [seed     [133742]
+            big-tlas (TlasIndex.new 0.05)
+            rpool2   (RingPool.new 64 128)
+            solid16  (PyramidBlas64.new &rpool2 16 1)
+            blases2  [solid16]
+            bvh8     (Cwbvh8.new)]
+        (do
+          ;; Fill `16^3` BLAS 0 uniformly with solid folded bricks (0 pool bricks consumed!)
+          (for [bz 0 4]
+            (for [by 0 4]
+              (for [bx 0 4]
+                (PyramidBlas64.set-folded-brick! (Array.unsafe-nth &blases2 0) &rpool2 bx by bz (cslab-i2u 42)))))
+
+          ;; Spawn 1,000 randomized 3D oriented & scaled instances across `[-120.0 .. +120.0]^3`
+          (for [i 0 1000]
+            (let [px  (prng-range &seed -120.0 120.0)
+                  py  (prng-range &seed -120.0 120.0)
+                  pz  (prng-range &seed -120.0 120.0)
+                  ax  (prng-range &seed -1.0 1.0)
+                  ay  (prng-range &seed -1.0 1.0)
+                  az  (prng-range &seed -1.0 1.0)
+                  ang (prng-range &seed 0.0 6.2831853)
+                  axs (Vector3.normalize &(Vector3.init (+ ax 0.01) (+ ay 0.02) (+ az 0.03)))
+                  rot (Quaternion.from-axis-angle axs ang)
+                  vs  (prng-range &seed 0.12 0.35)]
+              (ignore (TlasIndex.add! &big-tlas &(Vector3.init px py pz) &rot vs 16 0 TLAS_LAYER_MATTER i))))
+
+          (let [nc       (Cwbvh8.build-from-tlas! &bvh8 &big-tlas TLAS_LAYER_MATTER)
+                depth    (Cwbvh8.max-depth &bvh8)
+                gpu-u32s (the (Array Uint32) [])
+                npack8   (Cwbvh8.pack-gpu-words! &bvh8 &gpu-u32s)]
+            (do
+              (set! state (Test.assert-equal &state 1000 @(Cwbvh8.prim-count &bvh8)
+                            "CWBVH8 indexes all 1,000 randomized 3D instances"))
+              (set! state (Test.assert-true &state (and (> nc 0) (<= nc 1000))
+                            "CWBVH8 node count satisfies 1 <= node_count <= N"))
+              (set! state (Test.assert-equal &state (* nc 80) (Cwbvh8.byte-size &bvh8)
+                            "CWBVH8 exact 80-byte node footprint"))
+              (set! state (Test.assert-equal &state (* nc 20) (Array.length &gpu-u32s)
+                            "CWBVH8 packs exact 20 x u32 (80B) per node"))
+              (set! state (Test.assert-equal &state nc npack8
+                            "CWBVH8 pack-gpu-words! returns exact node count"))
+              (set! state (Test.assert-true &state (<= depth 5)
+                            "1,000-instance 3D CWBVH8 collapses to tree depth <= 5"))
+              (set! state (Test.assert-equal &state (- nc 1) (Cwbvh8.mlas-node-id &bvh8 (- nc 1))
+                            "CWBVH8 v1.w stores 1:1 paired mlas_node_id"))
+
+              ;; Verify camera-rebased `build-from-gpu-instances!` over packed 16-float GPU table
+              (let [cam-f   (the (Array Float) [])
+                    ncam    (TlasIndex.pack-gpu-instances! &big-tlas TLAS_LAYER_MATTER &cam-f)
+                    cam-bvh (Cwbvh8.new)
+                    cam-nc  (Cwbvh8.build-from-gpu-instances! &cam-bvh &cam-f ncam)]
+                (set! state (Test.assert-true &state (and (= ncam 1000) (= cam-nc nc))
+                              "Cwbvh8.build-from-gpu-instances! builds matching 1,000-instance tree")))
+
+              ;; Degenerate equal-centroid stress check: 20 concentric boxes at `(0,0,0)` split cleanly to 1-prim leaves
+              (let [deg-a6   (Array.replicate 120 &0.0)
+                    deg-pids (Array.replicate 20 &0)
+                    deg-bvh  (Cwbvh8.new)
+                    deg-out  (the (Array Int) [])]
+                (do
+                  (for [di 0 20]
+                    (let [r  (+ 1.0 (* 0.25 (Double.from-int di)))
+                          b6 (* di 6)]
+                      (do
+                        (Array.aset! &deg-pids di (+ 500 di))
+                        (Array.aset! &deg-a6 (+ b6 0) (- 0.0 r))
+                        (Array.aset! &deg-a6 (+ b6 1) (- 0.0 r))
+                        (Array.aset! &deg-a6 (+ b6 2) (- 0.0 r))
+                        (Array.aset! &deg-a6 (+ b6 3) r)
+                        (Array.aset! &deg-a6 (+ b6 4) r)
+                        (Array.aset! &deg-a6 (+ b6 5) r))))
+                  (let [dnc (Cwbvh8.build-from-raw-aabbs! &deg-bvh &deg-a6 &deg-pids 20)
+                        q0  (AABB.init (Vector3.init -0.1 -0.1 -0.1) (Vector3.init 0.1 0.1 0.1))]
+                    (do
+                      (Cwbvh8.query-aabb-into! &deg-bvh &q0 &deg-out)
+                      (set! state (Test.assert-true &state (and (> dnc 0) (= (Array.length &deg-out) 20))
+                                    "Degenerate concentric equal-centroid AABBs split cleanly with 100% recall"))))))
+
+              ;; 20 Randomized 3D AABB Overlap Queries: 0 missed overlaps & 100.0% exact TLAS set parity!
+              (let [aabb-parity-ok true
+                    raw-recall-ok  true
+                    total-raw-aabb 0]
+                (do
+                  (for [qi 0 20]
+                    (let [cx   (prng-range &seed -100.0 100.0)
+                          cy   (prng-range &seed -100.0 100.0)
+                          cz   (prng-range &seed -100.0 100.0)
+                          hx   (prng-range &seed 4.0 18.0)
+                          hy   (prng-range &seed 4.0 18.0)
+                          hz   (prng-range &seed 4.0 18.0)
+                          qbox (AABB.init (Vector3.init (- cx hx) (- cy hy) (- cz hz))
+                                          (Vector3.init (+ cx hx) (+ cy hy) (+ cz hz)))
+                          bf-ids  (the (Array Int) [])
+                          raw-ids (the (Array Int) [])
+                          ex-ids  (the (Array Int) [])]
+                      (do
+                        (brute-force-query-aabb! &big-tlas &qbox TLAS_LAYER_MATTER &bf-ids)
+                        (Cwbvh8.query-aabb-into! &bvh8 &qbox &raw-ids)
+                        (Cwbvh8.query-tlas-aabb-into! &bvh8 &big-tlas &qbox TLAS_LAYER_MATTER &ex-ids)
+                        (set! total-raw-aabb (+ total-raw-aabb (Array.length &raw-ids)))
+                        (when (/= (Array.length &bf-ids) (Array.length &ex-ids))
+                          (set! aabb-parity-ok false))
+                        (for [bi 0 (Array.length &bf-ids)]
+                          (let [target @(Array.unsafe-nth &bf-ids bi)]
+                            (do
+                              (when (not (array-contains-int? &raw-ids target))
+                                (set! raw-recall-ok false))
+                              (when (not (array-contains-int? &ex-ids target))
+                                (set! aabb-parity-ok false))))))))
+                  (set! state (Test.assert-true &state raw-recall-ok
+                                "CWBVH8 conservative e8 u8 AABB query has 0 missed overlaps across 20 random boxes"))
+                  (set! state (Test.assert-true &state aabb-parity-ok
+                                "CWBVH8 + TLAS AABB query achieves 100.0% exact set parity vs brute-force O(N)"))
+                  (set! state (Test.assert-true &state (< total-raw-aabb (* 20 80))
+                                "CWBVH8 AABB query visits < 8% of 1,000 instances on average"))))
+
+              ;; 50 Randomized 3D Rays: 100.0% exact ray-hit parity vs brute-force O(1,000) & `< 8%` visited instances!
+              (let [ray-parity-ok  true
+                    ray-recall-ok  true
+                    total-visited  0
+                    hits-confirmed 0]
+                (do
+                  (for [ri 0 50]
+                    (let [ox  (prng-range &seed -150.0 150.0)
+                          oy  (prng-range &seed -150.0 150.0)
+                          oz  (prng-range &seed -150.0 150.0)
+                          ;; Aim generally toward the interior cloud `[-60 .. +60]^3` so many rays score real hits!
+                          tx  (prng-range &seed -60.0 60.0)
+                          ty  (prng-range &seed -60.0 60.0)
+                          tz  (prng-range &seed -60.0 60.0)
+                          ro  (Vector3.init ox oy oz)
+                          rd  (if (= ri 0)
+                                ;; Include an exact axis-aligned ray (`dx = 0, dy = 0`) to test 0-division slab safety!
+                                (Vector3.init 0.0 0.0 (if (< oz 0.0) 1.0 -1.0))
+                                (Vector3.normalize &(Vector3.sub &(Vector3.init tx ty tz) &ro)))
+                          bf-hit  (brute-force-raycast-pyramids &big-tlas &blases2 &rpool2 &ro &rd 400.0 TLAS_LAYER_MATTER)
+                          cw-hit  (Cwbvh8.raycast-pyramids &bvh8 &big-tlas &blases2 &rpool2 &ro &rd 400.0 TLAS_LAYER_MATTER)
+                          ord-ids (the (Array Int) [])]
+                      (do
+                        (Cwbvh8.raycast-ordered-into! &bvh8 &ro &rd 400.0 &ord-ids)
+                        (set! total-visited (+ total-visited (Array.length &ord-ids)))
+                        (when @(TlasWorldHit.hit &bf-hit)
+                          (do
+                            (set! hits-confirmed (+ hits-confirmed 1))
+                            (when (not (array-contains-int? &ord-ids @(TlasWorldHit.inst-id &bf-hit)))
+                              (set! ray-recall-ok false))))
+                        (if (not (= @(TlasWorldHit.hit &bf-hit) @(TlasWorldHit.hit &cw-hit)))
+                          (set! ray-parity-ok false)
+                          (when @(TlasWorldHit.hit &bf-hit)
+                            (when (or (/= @(TlasWorldHit.inst-id &bf-hit) @(TlasWorldHit.inst-id &cw-hit))
+                                      (not (approx= @(TlasWorldHit.t-world &bf-hit) @(TlasWorldHit.t-world &cw-hit) 0.0001)))
+                              (set! ray-parity-ok false)))))))
+                  (set! state (Test.assert-true &state (> hits-confirmed 15)
+                                "50 random 3D rays score > 15 multi-instance OBB hits"))
+                  (set! state (Test.assert-true &state ray-recall-ok
+                                "CWBVH8 raycast-ordered-into! never misses a single true hit (0 e8 quantization misses)"))
+                  (set! state (Test.assert-true &state ray-parity-ok
+                                "50 random 3D rays achieve 100.0% exact hit & distance parity vs O(1,000) brute force"))
+                  ;; 8% of (50 rays * 1,000 instances = 50,000) is 4,000 total candidate visits!
+                  (set! state (Test.assert-true &state (< total-visited 4000)
+                                "CWBVH8 visits < 8% of 1,000 instances across 50 random rays"))))
+
+              ;; ===================================================================
+              ;; Part C: Live Radeon RX 580 `WGPU.create-pipeline` + 1,000-Instance GPU Dispatch!
+              ;; ===================================================================
+              (let [nc-str     (Int.str nc)
+                    gpu-node-f (the (Array Float) [])
+                    gpu-prim-f (the (Array Float) [])
+                    gpu-inst-f (the (Array Float) [])
+                    pids-ref   (Cwbvh8.prim-ids &bvh8)
+                    wgsl-src   (String.concat &[
+                                 (TlasWGSL.instance-transforms-wgsl)
+                                 (TlasWGSL.cwbvh8-traversal-wgsl "cwbvh_nodes" "cwbvh_prims")
+                                 @"@group(0) @binding(0) var<storage, read> cwbvh_nodes: array<Cwbvh8NodeGPU>;\n"
+                                 @"@group(0) @binding(1) var<storage, read> cwbvh_prims: array<u32>;\n"
+                                 @"@group(0) @binding(2) var<storage, read> tlas_insts:  array<TlasInstanceGPU>;\n"
+                                 @"@group(0) @binding(3) var<storage, read_write> out_hits: array<vec4<f32>, 64>;\n\n"
+                                 @"@compute @workgroup_size(64)\n"
+                                 @"fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {\n"
+                                 @"    let nn    = " (String.copy &nc-str) @"u;\n"
+                                 @"    let ro    = vec3<f32>(f32(gid.x) * 0.5, 0.0, -150.0);\n"
+                                 @"    let rd    = vec3<f32>(0.0, 0.0, 1.0);\n"
+                                 @"    let inv_d = ctlas_cwbvh8_inv_dir(rd);\n"
+                                 @"    var stack_id: array<u32, 24>;\n"
+                                 @"    var stack_t:  array<f32, 24>;\n"
+                                 @"    var sp:       u32 = 0u;\n"
+                                 @"    ctlas_cwbvh8_init_stack(&stack_id, &stack_t, &sp, nn);\n"
+                                 @"    var first_id: i32 = -1;\n"
+                                 @"    var first_tn: f32 = 400.0;\n"
+                                 @"    var total_n:  u32 = 0u;\n"
+                                 @"    var cand_id:  u32 = 0u;\n"
+                                 @"    var cand_tn:  f32 = 0.0;\n"
+                                 @"    while (ctlas_cwbvh8_next_leaf(nn, ro, inv_d, 400.0, &stack_id, &stack_t, &sp, &cand_id, &cand_tn)) {\n"
+                                 @"        let inst  = tlas_insts[cand_id];\n"
+                                 @"        let p_loc = ctlas_world_to_local(inst, ro + rd * cand_tn);\n"
+                                 @"        if (total_n == 0u && p_loc.x > -10000.0) {\n"
+                                 @"            first_id = i32(cand_id);\n"
+                                 @"            first_tn = cand_tn;\n"
+                                 @"        }\n"
+                                 @"        total_n = total_n + 1u;\n"
+                                 @"    }\n"
+                                 @"    var batch_ids: array<u32, 32>;\n"
+                                 @"    var batch_tn:  array<f32, 32>;\n"
+                                 @"    let n_batch = ctlas_cwbvh8_collect_ray_hits(nn, ro, rd, 400.0, &batch_ids, &batch_tn);\n"
+                                 @"    out_hits[gid.x] = vec4<f32>(first_tn, f32(first_id), f32(total_n), f32(n_batch));\n"
+                                 @"}\n"
+                               ])]
+                (do
+                  (ignore (Cwbvh8.pack-gpu-floats! &bvh8 &gpu-node-f))
+                  (ignore (TlasIndex.pack-gpu-instances! &big-tlas TLAS_LAYER_MATTER &gpu-inst-f))
+                  (for [pi 0 (Array.length pids-ref)]
+                    (Array.push-back! &gpu-prim-f (ctlas-u32-as-f32 @(Array.unsafe-nth pids-ref pi))))
+                  (match (WGPU.create-context)
+                    (Result.Error e)
+                      (do
+                        (println* "WGPU context error: " &e)
+                        (set! state (Test.assert-true &state false "Radeon RX 580 WGPU context created")))
+                    (Result.Success ctx)
+                      (match (WGPU.create-pipeline ctx &wgsl-src "cs_main")
+                        (Result.Error pe)
+                          (do
+                            (WGPU.free-context ctx)
+                            (println* "WGSL compile error: " &pe)
+                            (set! state (Test.assert-true &state false "TlasWGSL CWBVH8 shader compiled on RX 580")))
+                        (Result.Success pipe)
+                          (let [werr (String.from-cstr (WGPU.last-error-))]
+                            (do
+                              (set! state (Test.assert-equal &state "no error" &werr
+                                            "TlasWGSL.cwbvh8-traversal-wgsl (ctlas_cwbvh8_next_leaf) compiled with 0 WGPU errors on Radeon RX 580"))
+                              (let [b0 (Result.unsafe-from-success (WGPU.create-buffer ctx (Array.length &gpu-node-f)))
+                                    b1 (Result.unsafe-from-success (WGPU.create-buffer ctx (Array.length &gpu-prim-f)))
+                                    b2 (Result.unsafe-from-success (WGPU.create-buffer ctx (Array.length &gpu-inst-f)))
+                                    b3 (Result.unsafe-from-success (WGPU.create-buffer ctx 256))]
+                                (do
+                                  (WGPU.write-floats ctx b0 &gpu-node-f)
+                                  (WGPU.write-floats ctx b1 &gpu-prim-f)
+                                  (WGPU.write-floats ctx b2 &gpu-inst-f)
+                                  (let [bufs [b0 b1 b2 b3]
+                                        bg   (Result.unsafe-from-success (WGPU.create-bind-group ctx pipe &bufs))]
+                                    (do
+                                      (WGPU.dispatch ctx pipe bg 1)
+                                      (let [gpu-out  (WGPU.read-floats ctx b3 256)
+                                            cpu-ray0 (the (Array Int) [])
+                                            ro0      (Vector3.init 0.0 0.0 -150.0)
+                                            rd0      (Vector3.init 0.0 0.0 1.0)]
+                                        (do
+                                          (Cwbvh8.raycast-ordered-into! &bvh8 &ro0 &rd0 400.0 &cpu-ray0)
+                                          (let [gpu-first-id (Float.to-int @(Array.unsafe-nth &gpu-out 1))
+                                                gpu-total-n  (Float.to-int @(Array.unsafe-nth &gpu-out 2))
+                                                cpu-first-id (if (> (Array.length &cpu-ray0) 0) @(Array.unsafe-nth &cpu-ray0 0) -1)]
+                                            (do
+                                              (set! state (Test.assert-equal &state (Array.length &cpu-ray0) gpu-total-n
+                                                            "Radeon RX 580 GPU ctlas_cwbvh8_next_leaf matches CPU candidate count on 1,000-instance CWBVH8"))
+                                              (set! state (Test.assert-equal &state cpu-first-id gpu-first-id
+                                                            "Radeon RX 580 GPU ctlas_cwbvh8_next_leaf matches exact closest front-to-back leaf ID"))))))
+                                      (WGPU.free-bind-group bg)))
+                                  (WGPU.free-buffer b0)
+                                  (WGPU.free-buffer b1)
+                                  (WGPU.free-buffer b2)
+                                  (WGPU.free-buffer b3)))
+                              (WGPU.free-pipeline pipe)
+                              (WGPU.free-context ctx)))))))
+
+              (PyramidBlas64.clear! (Array.unsafe-nth &blases2 0) &rpool2)
+              (set! state (Test.assert-equal &state 0 (RingPool.live-count &rpool2)
+                            "All RingPool bricks freed cleanly after 1,000-instance CWBVH8 suite"))))))
+
+      (Test.print-test-results &state)
+      (if (> @(Test.State.failed &state) 0) 1 0))))

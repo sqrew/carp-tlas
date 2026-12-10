@@ -1,0 +1,10 @@
+;; =============================================================================
+;; carp-tlas / carp-tlas.carp
+;; Payload-Agnostic World-Space Multi-Scale `TLAS`, `CWBVH8` + `carp-ecs-lite`
+;; =============================================================================
+
+(load-once "tlas_core.carp")
+(load-once "tlas_cwbvh8.carp")
+(load-once "tlas_ecs.carp")
+(load-once "tlas_coords.carp")
+(load-once "tlas_wgsl.carp")

@@ -1,0 +1,387 @@
+;; =============================================================================
+;; carp-tlas / tlas_cwbvh8.carp
+;; `80-Byte` Compressed Wide 8-Way `u8`-Quantized BVH (`CWBVH8`) for CPU + WebGPU
+;;
+;; Exact `80-byte` (`20 x uint32` / `5 x vec4<u32>`) Node Layout:
+;;   - `v0` (`vec4<f32>`): `pmin.xyz`, `bitcast<f32>(ex | (ey<<8) | (ez<<16) | (child_mask8<<24))`
+;;   - `v1` (`vec4<u32>`): `imask8`, `child_base32`, `prim_base32`, `mlas_node_id32`
+;;   - `v2` (`vec4<u32>`): `qlox_0_3`, `qlox_4_7`, `qhix_0_3`, `qhix_4_7`
+;;   - `v3` (`vec4<u32>`): `qloy_0_3`, `qloy_4_7`, `qhiy_0_3`, `qhiy_4_7`
+;;   - `v4` (`vec4<u32>`): `qloz_0_3`, `qloz_4_7`, `qhiz_0_3`, `qhiz_4_7`
+;; =============================================================================
+
+(load-once "tlas_core.carp")
+(relative-include "tlas_cwbvh8.h")
+
+(use Double)
+(use Vector3)
+(use Quaternion)
+(use Geometry)
+
+(deftemplate ctlas-u32-arr-ptr (Fn [(Ref (Array Uint32))] (Ptr Uint32))
+  "uint32_t* $NAME(Array* a)" "$DECL { return (uint32_t*)a->data; }")
+
+(deftemplate ctlas-f32-arr-ptr (Fn [(Ref (Array Float))] (Ptr Float))
+  "float* $NAME(Array* a)" "$DECL { return (float*)a->data; }")
+
+(deftemplate ctlas-dbl-arr-ptr (Fn [(Ref (Array Double))] (Ptr Double))
+  "double* $NAME(Array* a)" "$DECL { return (double*)a->data; }")
+
+(deftemplate ctlas-int-arr-ptr (Fn [(Ref (Array Int))] (Ptr Int))
+  "int* $NAME(Array* a)" "$DECL { return (int*)a->data; }")
+
+(deftemplate ctlas-u32word-as-f32 (Fn [Uint32] Float)
+  "float $NAME(uint32_t u)" "$DECL { return cb_cwbvh8_u2f(u); }")
+
+(deftemplate ctlas-i2u32 (Fn [Int] Uint32)
+  "uint32_t $NAME(int v)" "$DECL { return (uint32_t)v; }")
+
+(deftemplate ctlas-u2i32 (Fn [Uint32] Int)
+  "int $NAME(uint32_t v)" "$DECL { return (int)v; }")
+
+(deftemplate ctlas-cwbvh8-build-c (Fn [(Ptr Double) (Ptr Int) Int Int (Ptr Uint32) (Ptr Int) (Ptr Double)] Int)
+  "int $NAME(double* a6, int* pids, int n, int cap, uint32_t* nw, int* op, double* nb)"
+  "$DECL { return cb_cwbvh8_build(a6, pids, n, cap, nw, op, nb); }")
+
+(deftemplate ctlas-cwbvh8-max-depth-c (Fn [(Ptr Uint32) Int] Int)
+  "int $NAME(uint32_t* nw, int nc)"
+  "$DECL { return cb_cwbvh8_max_depth(nw, nc); }")
+
+(deftemplate ctlas-cwbvh8-query-aabb-c (Fn [(Ptr Uint32) (Ptr Int) Int
+                                            Double Double Double Double Double Double
+                                            (Ptr Int) Int] Int)
+  "int $NAME(uint32_t* nw, int* pids, int nc,
+             double lox, double loy, double loz, double hix, double hiy, double hiz,
+             int* out_ids, int maxo)"
+  "$DECL { return cb_cwbvh8_query_aabb(nw, pids, nc, lox, loy, loz, hix, hiy, hiz, out_ids, maxo); }")
+
+(deftemplate ctlas-cwbvh8-raycast-ordered-c (Fn [(Ptr Uint32) (Ptr Int) Int
+                                                 Double Double Double Double Double Double Double
+                                                 (Ptr Int) Int] Int)
+  "int $NAME(uint32_t* nw, int* pids, int nc,
+             double ox, double oy, double oz, double dx, double dy, double dz, double tmax,
+             int* out_ids, int maxo)"
+  "$DECL { return cb_cwbvh8_raycast_ordered(nw, pids, nc, ox, oy, oz, dx, dy, dz, tmax, out_ids, maxo); }")
+
+(deftemplate ctlas-cwbvh8-safe-inv-dir-c (Fn [Double] Float)
+  "float $NAME(double d)" "$DECL { return cb_cwbvh8_safe_inv_dir(d); }")
+
+(deftemplate ctlas-cwbvh8-next-leaf-c (Fn [(Ptr Uint32) (Ptr Int) Int
+                                           Float Float Float Float Float Float Float
+                                           (Ptr Uint32) (Ptr Float) (Ptr Int)
+                                           (Ptr Int) (Ptr Float)] Int)
+  "int $NAME(uint32_t* nw, int* pids, int nc,
+             float rox, float roy, float roz, float idx, float idy, float idz, float best_t,
+             uint32_t* sid, float* st, int* sp, int* oinst, float* otn)"
+  "$DECL { return cb_cwbvh8_next_leaf(nw, pids, nc, rox, roy, roz, idx, idy, idz, best_t, sid, st, sp, oinst, otn); }")
+
+(deftype Cwbvh8 [
+  node-words  (Array Uint32)
+  prim-ids    (Array Int)
+  node-bounds (Array Double)
+  node-count  Int
+  prim-count  Int
+])
+
+(defmodule Cwbvh8
+  (defn new []
+    (Cwbvh8.init [] [] [] 0 0))
+
+  (defn clear! [bvh8]
+    (do
+      (Cwbvh8.set-node-words! bvh8 [])
+      (Cwbvh8.set-prim-ids! bvh8 [])
+      (Cwbvh8.set-node-bounds! bvh8 [])
+      (Cwbvh8.set-node-count! bvh8 0)
+      (Cwbvh8.set-prim-count! bvh8 0)))
+
+  (defn byte-size [bvh8]
+    (* @(Cwbvh8.node-count bvh8) 80))
+
+  (defn max-depth [bvh8]
+    (let [nc @(Cwbvh8.node-count bvh8)]
+      (if (<= nc 0)
+        0
+        (ctlas-cwbvh8-max-depth-c (ctlas-u32-arr-ptr (Cwbvh8.node-words bvh8)) nc))))
+
+  (defn node-center [bvh8 node-idx]
+    (let [nb (Cwbvh8.node-bounds bvh8)
+          b  (* node-idx 4)]
+      (Vector3.init @(Array.unsafe-nth nb b)
+                    @(Array.unsafe-nth nb (+ b 1))
+                    @(Array.unsafe-nth nb (+ b 2)))))
+
+  (defn node-half-ext [bvh8 node-idx]
+    @(Array.unsafe-nth (Cwbvh8.node-bounds bvh8) (+ (* node-idx 4) 3)))
+
+  (defn mlas-node-id [bvh8 node-idx]
+    (ctlas-u2i32 @(Array.unsafe-nth (Cwbvh8.node-words bvh8) (+ (* node-idx 20) 7))))
+
+  (defn set-mlas-node-id! [bvh8 node-idx mlas-id]
+    (when (and (>= node-idx 0) (< node-idx @(Cwbvh8.node-count bvh8)))
+      (Array.aset! (Cwbvh8.node-words bvh8) (+ (* node-idx 20) 7) (ctlas-i2u32 mlas-id))))
+
+  ;; Build `CWBVH8` directly from `count` raw 6-Double AABBs (`[min_x, min_y, min_z, max_x, max_y, max_z]`)
+  ;; and `count` primitive/instance IDs (`prim-id-array`). Returns `node-count`.
+  (defn build-from-raw-aabbs! [bvh8 aabb-min-max6-array prim-id-array count]
+    (if (or (<= count 0)
+            (< (Array.length aabb-min-max6-array) (* count 6))
+            (< (Array.length prim-id-array) count))
+      (do (clear! bvh8) 0)
+      (let [zword      (ctlas-i2u32 0)
+            tmp-words  (Array.replicate (* count 20) &zword)
+            tmp-prims  (Array.replicate count &0)
+            tmp-bounds (Array.replicate (* count 4) &0.0)
+            nc         (ctlas-cwbvh8-build-c
+                         (ctlas-dbl-arr-ptr aabb-min-max6-array)
+                         (ctlas-int-arr-ptr prim-id-array)
+                         count
+                         count
+                         (ctlas-u32-arr-ptr &tmp-words)
+                         (ctlas-int-arr-ptr &tmp-prims)
+                         (ctlas-dbl-arr-ptr &tmp-bounds))]
+        (if (<= nc 0)
+          (do (clear! bvh8) 0)
+          (let [nw20    (* nc 20)
+                nb4     (* nc 4)
+                fwords  (Array.replicate nw20 &zword)
+                fbounds (Array.replicate nb4 &0.0)]
+            (do
+              (for [i 0 nw20]
+                (Array.aset! &fwords i @(Array.unsafe-nth &tmp-words i)))
+              (for [j 0 nb4]
+                (Array.aset! &fbounds j @(Array.unsafe-nth &tmp-bounds j)))
+              (Cwbvh8.set-node-words! bvh8 fwords)
+              (Cwbvh8.set-prim-ids! bvh8 tmp-prims)
+              (Cwbvh8.set-node-bounds! bvh8 fbounds)
+              (Cwbvh8.set-node-count! bvh8 nc)
+              (Cwbvh8.set-prim-count! bvh8 count)
+              nc))))))
+
+  ;; Build `CWBVH8` directly over a packed `16-float` `TlasInstanceGPU` table (e.g. `pack-camera-tlas-gpu!`)!
+  (defn build-from-gpu-instances! [bvh8 gpu-floats16 count]
+    (if (or (<= count 0) (< (Array.length gpu-floats16) (* count 16)))
+      (do (clear! bvh8) 0)
+      (let [aabbs6 (Array.replicate (* count 6) &0.0)
+            pids   (Array.replicate count &0)]
+        (do
+          (for [i 0 count]
+            (let [b    (* i 16)
+                  pos  (Vector3.init (Double.from-float @(Array.unsafe-nth gpu-floats16 (+ b 0)))
+                                     (Double.from-float @(Array.unsafe-nth gpu-floats16 (+ b 1)))
+                                     (Double.from-float @(Array.unsafe-nth gpu-floats16 (+ b 2))))
+                  rot  (Quaternion.init (Double.from-float @(Array.unsafe-nth gpu-floats16 (+ b 4)))
+                                        (Double.from-float @(Array.unsafe-nth gpu-floats16 (+ b 5)))
+                                        (Double.from-float @(Array.unsafe-nth gpu-floats16 (+ b 6)))
+                                        (Double.from-float @(Array.unsafe-nth gpu-floats16 (+ b 7))))
+                  hext (Double.from-float @(Array.unsafe-nth gpu-floats16 (+ b 15)))
+                  box  (TlasIndex.compute-obb-aabb &pos &rot hext)
+                  bmin (AABB.min &box)
+                  bmax (AABB.max &box)
+                  a6   (* i 6)]
+              (do
+                (Array.aset! &pids i i)
+                (Array.aset! &aabbs6 (+ a6 0) @(Vector3.x bmin))
+                (Array.aset! &aabbs6 (+ a6 1) @(Vector3.y bmin))
+                (Array.aset! &aabbs6 (+ a6 2) @(Vector3.z bmin))
+                (Array.aset! &aabbs6 (+ a6 3) @(Vector3.x bmax))
+                (Array.aset! &aabbs6 (+ a6 4) @(Vector3.y bmax))
+                (Array.aset! &aabbs6 (+ a6 5) @(Vector3.z bmax)))))
+          (build-from-raw-aabbs! bvh8 &aabbs6 &pids count)))))
+
+  ;; Build `CWBVH8` over all active `TlasIndex` instances matching `layer-mask`. Returns `node-count`.
+  (defn build-from-tlas! [bvh8 tlas layer-mask]
+    (let [ents   (TlasIndex.entries tlas)
+          n      (Array.length ents)
+          aabbs6 (the (Array Double) [])
+          pids   (the (Array Int) [])]
+      (do
+        (for [i 0 n]
+          (let [e (Array.unsafe-nth ents i)]
+            (when (and @(TlasEntry.active e)
+                       (/= (Int.bit-and @(TlasEntry.layer-mask e) layer-mask) 0))
+              (let [box  (TlasIndex.compute-obb-aabb (TlasEntry.pos e) (TlasEntry.rot e) @(TlasEntry.half-ext e))
+                    bmin (AABB.min &box)
+                    bmax (AABB.max &box)]
+                (do
+                  (Array.push-back! &pids i)
+                  (Array.push-back! &aabbs6 @(Vector3.x bmin))
+                  (Array.push-back! &aabbs6 @(Vector3.y bmin))
+                  (Array.push-back! &aabbs6 @(Vector3.z bmin))
+                  (Array.push-back! &aabbs6 @(Vector3.x bmax))
+                  (Array.push-back! &aabbs6 @(Vector3.y bmax))
+                  (Array.push-back! &aabbs6 @(Vector3.z bmax)))))))
+        (build-from-raw-aabbs! bvh8 &aabbs6 &pids (Array.length &pids)))))
+
+  ;; Conservative `O(log_8 N)` quantized `u8` AABB overlap query (0 false negatives!)
+  (defn query-aabb-into! [bvh8 query-box out-inst-ids]
+    (let [nc @(Cwbvh8.node-count bvh8)
+          pc @(Cwbvh8.prim-count bvh8)]
+      (when (and (> nc 0) (> pc 0))
+        (let [qmin (AABB.min query-box)
+              qmax (AABB.max query-box)
+              tmp  (Array.replicate pc &0)
+              nhit (ctlas-cwbvh8-query-aabb-c
+                     (ctlas-u32-arr-ptr (Cwbvh8.node-words bvh8))
+                     (ctlas-int-arr-ptr (Cwbvh8.prim-ids bvh8))
+                     nc
+                     @(Vector3.x qmin) @(Vector3.y qmin) @(Vector3.z qmin)
+                     @(Vector3.x qmax) @(Vector3.y qmax) @(Vector3.z qmax)
+                     (ctlas-int-arr-ptr &tmp)
+                     pc)]
+          (for [i 0 nhit]
+            (Array.push-back! out-inst-ids @(Array.unsafe-nth &tmp i)))))))
+
+  ;; Exact `O(log_8 N)` AABB query over `tlas` via `CWBVH8` pruning + exact `TlasEntry` OBB-AABB filter!
+  (defn query-tlas-aabb-into! [bvh8 tlas query-box layer-mask out-inst-ids]
+    (let [cands (the (Array Int) [])
+          ents  (TlasIndex.entries tlas)
+          nents (Array.length ents)
+          qmin  (AABB.min query-box)
+          qmax  (AABB.max query-box)]
+      (do
+        (query-aabb-into! bvh8 query-box &cands)
+        (for [i 0 (Array.length &cands)]
+          (let [id @(Array.unsafe-nth &cands i)]
+            (when (and (>= id 0) (< id nents))
+              (let [e (Array.unsafe-nth ents id)]
+                (when (and @(TlasEntry.active e)
+                           (/= (Int.bit-and @(TlasEntry.layer-mask e) layer-mask) 0))
+                  (let [ebox (TlasIndex.compute-obb-aabb (TlasEntry.pos e) (TlasEntry.rot e) @(TlasEntry.half-ext e))
+                        emin (AABB.min &ebox)
+                        emax (AABB.max &ebox)]
+                    (when (and (<= @(Vector3.x emin) @(Vector3.x qmax)) (>= @(Vector3.x emax) @(Vector3.x qmin))
+                               (<= @(Vector3.y emin) @(Vector3.y qmax)) (>= @(Vector3.y emax) @(Vector3.y qmin))
+                               (<= @(Vector3.z emin) @(Vector3.z qmax)) (>= @(Vector3.z emax) @(Vector3.z qmin)))
+                      (Array.push-back! out-inst-ids id)))))))))))
+
+  ;; Front-to-back `t_near`-ordered `CWBVH8` ray leaf collector!
+  (defn raycast-ordered-into! [bvh8 origin dir max-dist out-inst-ids]
+    (let [nc @(Cwbvh8.node-count bvh8)
+          pc @(Cwbvh8.prim-count bvh8)]
+      (when (and (> nc 0) (> pc 0) (> max-dist 0.0))
+        (let [tmp  (Array.replicate pc &0)
+              nhit (ctlas-cwbvh8-raycast-ordered-c
+                     (ctlas-u32-arr-ptr (Cwbvh8.node-words bvh8))
+                     (ctlas-int-arr-ptr (Cwbvh8.prim-ids bvh8))
+                     nc
+                     @(Vector3.x origin) @(Vector3.y origin) @(Vector3.z origin)
+                     @(Vector3.x dir)    @(Vector3.y dir)    @(Vector3.z dir)
+                     max-dist
+                     (ctlas-int-arr-ptr &tmp)
+                     pc)]
+          (for [i 0 nhit]
+            (Array.push-back! out-inst-ids @(Array.unsafe-nth &tmp i)))))))
+
+  ;; Front-to-back ordered early-out `CWBVH8 -> PyramidBlas64` world raycaster!
+  ;; Dynamically shrinks `cur-max` on every BLAS voxel hit, pruning occluded `CWBVH8` subtrees & leaves
+  ;; as soon as `t_near >= best_t`!
+  (defn raycast-pyramids [bvh8 tlas blas-array ring-pool origin dir max-dist layer-mask]
+    (let [nc   @(Cwbvh8.node-count bvh8)
+          dmag (Vector3.mag dir)]
+      (if (or (<= nc 0) (<= max-dist 0.0) (<= dmag 0.000000000001))
+        (TlasWorldHit.miss)
+        (let [nrm-d    (Vector3.mul dir (/ 1.0 dmag))
+              rox      (Double.to-float @(Vector3.x origin))
+              roy      (Double.to-float @(Vector3.y origin))
+              roz      (Double.to-float @(Vector3.z origin))
+              inv-dx   (ctlas-cwbvh8-safe-inv-dir-c @(Vector3.x &nrm-d))
+              inv-dy   (ctlas-cwbvh8-safe-inv-dir-c @(Vector3.y &nrm-d))
+              inv-dz   (ctlas-cwbvh8-safe-inv-dir-c @(Vector3.z &nrm-d))
+              zword    (ctlas-i2u32 0)
+              stack-id (Array.replicate 24 &zword)
+              stack-t  (Array.replicate 24 &0.0f)
+              sp-box   [1]
+              out-inst [-1]
+              out-tn   [0.0f]
+              cur-max  max-dist
+              best     (TlasWorldHit.miss)
+              ents     (TlasIndex.entries tlas)
+              nents    (Array.length ents)]
+          (do
+            (while (/= (ctlas-cwbvh8-next-leaf-c
+                         (ctlas-u32-arr-ptr (Cwbvh8.node-words bvh8))
+                         (ctlas-int-arr-ptr (Cwbvh8.prim-ids bvh8))
+                         nc
+                         rox roy roz inv-dx inv-dy inv-dz
+                         (Double.to-float cur-max)
+                         (ctlas-u32-arr-ptr &stack-id)
+                         (ctlas-f32-arr-ptr &stack-t)
+                         (ctlas-int-arr-ptr &sp-box)
+                         (ctlas-int-arr-ptr &out-inst)
+                         (ctlas-f32-arr-ptr &out-tn))
+                       0)
+              (let [inst-id @(Array.unsafe-nth &out-inst 0)]
+                (when (and (>= inst-id 0) (< inst-id nents))
+                  (let [e (Array.unsafe-nth ents inst-id)]
+                    (when (and @(TlasEntry.active e)
+                               (/= (Int.bit-and @(TlasEntry.layer-mask e) layer-mask) 0))
+                      (let [bid @(TlasEntry.blas-id e)]
+                        (when (and (>= bid 0) (< bid (Array.length blas-array)))
+                          (let [ro-loc (TlasIndex.world->local-voxel tlas inst-id origin)
+                                rd-loc (TlasIndex.world-dir->local tlas inst-id &nrm-d)
+                                tmax-v (* cur-max @(TlasEntry.inv-voxel e))
+                                lhit   (PyramidBlas64.raycast-local
+                                         (Array.unsafe-nth blas-array bid)
+                                         ring-pool
+                                         @(Vector3.x &ro-loc) @(Vector3.y &ro-loc) @(Vector3.z &ro-loc)
+                                         @(Vector3.x &rd-loc) @(Vector3.y &rd-loc) @(Vector3.z &rd-loc)
+                                         tmax-v)]
+                            (when @(BlasRayHit.hit &lhit)
+                              (let [tw (* @(BlasRayHit.t &lhit) @(TlasEntry.voxel-size e))]
+                                (when (< tw cur-max)
+                                  (let [lnrm (Vector3.init @(BlasRayHit.nx &lhit) @(BlasRayHit.ny &lhit) @(BlasRayHit.nz &lhit))
+                                        wnrm (TlasIndex.local-dir->world tlas inst-id &lnrm)
+                                        wpt  (Vector3.add origin &(Vector3.mul &nrm-d tw))]
+                                    (do
+                                      (set! cur-max tw)
+                                      (set! best (TlasWorldHit.init
+                                                   true
+                                                   inst-id
+                                                   bid
+                                                   @(TlasEntry.entity-id e)
+                                                   tw
+                                                   wpt
+                                                   wnrm
+                                                   @(BlasRayHit.vx &lhit)
+                                                   @(BlasRayHit.vy &lhit)
+                                                   @(BlasRayHit.vz &lhit)
+                                                   @(BlasRayHit.payload &lhit)
+                                                   @(BlasRayHit.steps &lhit))))))))))))))))
+            best)))))
+
+  ;; Pack `80-byte` `Cwbvh8Node`s (`20 x Uint32` per node) into `out-u32s` for WebGPU SSBO upload.
+  (defn pack-gpu-words! [bvh8 out-u32s]
+    (let [nw (Cwbvh8.node-words bvh8)
+          n  (Array.length nw)]
+      (do
+        (while (> (Array.length out-u32s) 0)
+          (ignore (Array.pop-back! out-u32s)))
+        (for [i 0 n]
+          (Array.push-back! out-u32s @(Array.unsafe-nth nw i)))
+        @(Cwbvh8.node-count bvh8))))
+
+  ;; Pack `80-byte` `Cwbvh8Node`s (`20 x Float` bit-patterns per node) into `out-floats` for WebGPU upload.
+  (defn pack-gpu-floats! [bvh8 out-floats]
+    (let [nw (Cwbvh8.node-words bvh8)
+          n  (Array.length nw)]
+      (do
+        (while (> (Array.length out-floats) 0)
+          (ignore (Array.pop-back! out-floats)))
+        (for [i 0 n]
+          (Array.push-back! out-floats (ctlas-u32word-as-f32 @(Array.unsafe-nth nw i))))
+        @(Cwbvh8.node-count bvh8))))
+)
+
+(defmodule TlasIndex
+  ;; Build and return a fresh `80-byte` `CWBVH8` over active `TlasIndex` instances matching `layer-mask`.
+  (defn build-cwbvh8 [tlas layer-mask]
+    (let [bvh8 (Cwbvh8.new)]
+      (do
+        (ignore (Cwbvh8.build-from-tlas! &bvh8 tlas layer-mask))
+        bvh8)))
+
+  ;; Rebuild an existing `CWBVH8` in-place from `tlas` active instances matching `layer-mask`.
+  (defn build-cwbvh8-into! [tlas layer-mask bvh8]
+    (Cwbvh8.build-from-tlas! bvh8 tlas layer-mask))
+)
