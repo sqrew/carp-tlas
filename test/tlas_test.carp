@@ -126,11 +126,11 @@
             q90z   (Quaternion.from-axis-angle (Vector3.init 0.0 0.0 1.0) 1.5707963267948966)]
         (do
           ;; Populate voxels in Matter BLAS (0), Heat BLAS (1), and Prop BLAS (2)
-          (PyramidBlas64.fill-uniform-folded! (Array.unsafe-nth &blases 1) &rpool (cslab-i2u 2930))
-          (PyramidBlas64.set-u32! (Array.unsafe-nth &blases 1) &rpool 48 32 32 (cslab-i2u 18000) false true)
+          (PyramidBlas64.fill-uniform-folded! (Array.unsafe-nth &blases 1) &rpool (cinterop-i2u 2930))
+          (PyramidBlas64.set-u32! (Array.unsafe-nth &blases 1) &rpool 48 32 32 (cinterop-i2u 18000) false true)
 
-          (PyramidBlas64.set-u32! (Array.unsafe-nth &blases 0) &rpool 128 128 128 (cslab-i2u 7) true false)
-          (PyramidBlas64.set-u32! (Array.unsafe-nth &blases 2) &rpool 8   8   2   (cslab-i2u 9) true false)
+          (PyramidBlas64.set-u32! (Array.unsafe-nth &blases 0) &rpool 128 128 128 (cinterop-i2u 7) true false)
+          (PyramidBlas64.set-u32! (Array.unsafe-nth &blases 2) &rpool 8   8   2   (cinterop-i2u 9) true false)
 
           ;; Attach ECS components to all 3 entities
           (ECS.add-component! &world &e-mat  (BlasRef.init 0 2))
@@ -151,7 +151,7 @@
           ;; Run ECS -> TLAS synchronization query!
           (ECS.query &world
                      (ent (pl TlasPlacement) (lnk TlasLink))
-                     (let [eid  (cslab-u2i (ECS.Entity.id &ent))
+                     (let [eid  (cinterop-u2i (ECS.Entity.id &ent))
                            nlnk (TlasECS.sync-entity-placement! &tlas eid pl lnk)]
                        (ECS.add-component! &world &ent nlnk)))
 
@@ -210,7 +210,7 @@
                                 "World TLAS raycast hits matter instance"))
                   (set! state (Test.assert-equal &state 2 @(TlasWorldHit.blas-id &whit)
                                 "Ordered BVH raycast hits nearer z=-10m prop before z=0m crucible"))
-                  (set! state (Test.assert-equal &state 9 (cslab-u2i @(TlasWorldHit.payload &whit))
+                  (set! state (Test.assert-equal &state 9 (cinterop-u2i @(TlasWorldHit.payload &whit))
                                 "World TLAS raycast returns prop payload 9"))
                   (set! state (Test.assert-true &state (approx= @(Vector3.z (TlasWorldHit.normal &whit)) -1.0 0.001)
                                 "World TLAS raycast transforms hit face normal to world -Z"))
@@ -253,7 +253,7 @@
           (for [bz 0 4]
             (for [by 0 4]
               (for [bx 0 4]
-                (PyramidBlas64.set-folded-brick! (Array.unsafe-nth &blases2 0) &rpool2 bx by bz (cslab-i2u 42)))))
+                (PyramidBlas64.set-folded-brick! (Array.unsafe-nth &blases2 0) &rpool2 bx by bz (cinterop-i2u 42)))))
 
           ;; Spawn 1,000 randomized 3D oriented & scaled instances across `[-120.0 .. +120.0]^3`
           (for [i 0 1000]

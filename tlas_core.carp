@@ -118,7 +118,8 @@
       (AABB.init (Vector3.sub pos &r) (Vector3.add pos &r))))
 
   (defn- build-entry [pos rot voxel-size grid-dim blas-id layer-mask entity-id proxy active]
-    (let [vs   (if (> voxel-size 0.0000001) voxel-size 0.0000001)
+    (let [mn   (Double.pow 10.0 -90.0)
+          vs   (if (> voxel-size mn) voxel-size mn)
           ivs  (/ 1.0 vs)
           gdim (if (> grid-dim 1) grid-dim 1)
           hext (* 0.5 (* (Double.from-int gdim) vs))
@@ -128,7 +129,8 @@
 
   ;; Insert a BLAS instance into the TLAS + SAH Fat-AABB BVH; returns stable `inst-id` (`>= 0`).
   (defn add! [tlas pos rot voxel-size grid-dim blas-id layer-mask entity-id]
-    (let [vs    (if (> voxel-size 0.0000001) voxel-size 0.0000001)
+    (let [mn    (Double.pow 10.0 -90.0)
+          vs    (if (> voxel-size mn) voxel-size mn)
           gdim  (if (> grid-dim 1) grid-dim 1)
           hext  (* 0.5 (* (Double.from-int gdim) vs))
           qn    (Quaternion.normalize rot)
@@ -163,7 +165,8 @@
         (when @(TlasEntry.active &old)
           (let [disp (Vector3.sub pos (TlasEntry.pos &old))
                 gdim @(TlasEntry.grid-dim &old)
-                vs   (if (> voxel-size 0.0000001) voxel-size 0.0000001)
+                mn   (Double.pow 10.0 -90.0)
+                vs   (if (> voxel-size mn) voxel-size mn)
                 hext (* 0.5 (* (Double.from-int gdim) vs))
                 qn   (Quaternion.normalize rot)
                 box  (compute-obb-aabb pos &qn hext)
